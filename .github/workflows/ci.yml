@@ -1,0 +1,46 @@
+# Runs on every push and pull request: the host tests, a check of the setup page's
+# script, and a full firmware build. The firmware built here is unsigned; signed
+# releases are made with tools/release.sh by whoever holds the key.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Host tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Unit tests
+        run: make -C tests/host test
+      - name: Setup page script and tools
+        run: |
+          python3 tools/check_page.py
+          python3 -m py_compile tools/mock_edge.py tools/check_image.py
+
+  firmware:
+    name: Firmware build
+    runs-on: ubuntu-latest
+    container: espressif/idf:v6.0.1
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          idf.py build
+          python3 tools/check_image.py build/sotreus-edge.bin
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sotreus-edge-unsigned
+          path: build/sotreus-edge.bin
+          if-no-files-found: error

@@ -11,6 +11,7 @@ sources are fetched by the browser itself, as on the real Edge.
 Login PIN: 12345678. Listens on 127.0.0.1 only.
 """
 import argparse
+import hashlib
 import json
 import secrets
 import struct
@@ -37,6 +38,9 @@ START = time.time()
 TOKENS = set()
 STATE = {
     "ctx": {},
+    "crash": True,
+    "watch": [{"entry": 0, "kind": "address", "value": "24:6f:28:aa:bb:cc", "label": "Van", "heard_ago_s": 12, "alerts": 1},
+              {"entry": 1, "kind": "drone", "label": "Drone", "alerts": 0}],
     "config": {
         "mode": "awareness", "link": "auto",
         "placement": {"mode": "travel"},
@@ -130,7 +134,8 @@ def status(args):
             m["radio"] = {"chip_mode": "rx", "rssi_now": -108}
     return {
         "uptime_ms": up, "time_valid": True, "time_source": "browser", "unix_ms": int(time.time() * 1000),
-        "mode": cfg["mode"], "battery": {"present": False, "source": "usb", "mv": 4180},
+        "mode": cfg["mode"], "firmware": {"on_trial": False}, "crash_report": STATE["crash"],
+        "battery": {"present": False, "source": "usb", "mv": 4180},
         "heap_free": 55400, "heap_min": 48900,
         "link": {"mode": cfg["link"], "state": "connected" if sta else "ap",
                  "ssid": "HomeNet" if sta else "Sotreus-Edge-96FF", "ip": "192.168.1.42" if sta else "192.168.4.1",
@@ -184,6 +189,10 @@ def record_bin(seq):
         body[12:16] = struct.pack("<I", r["count"])
         body[16] = len(adv)
         body[18:18 + len(adv)] = adv
+        if seq % 9 == 0:  # Bluetooth 5 extended advertising, on the long-range PHY
+            body[11] |= 0x08
+            body[80:84] = bytes([0x33, 1, 8, len(adv)])
+            body[84:84 + len(adv)] = adv
     elif r["type"] == "wifi_ap":
         ssid = r["ssid"].encode()
         body[0:6] = mac_bytes(r["bssid"])
@@ -204,7 +213,7 @@ def record_bin(seq):
         for i, h in enumerate(r["ssid_hashes"]):
             body[16 + 4 * i:20 + 4 * i] = struct.pack("<I", int(h, 16))
     body = bytes(body[:224])
-    body_len = {"ble": 80, "wifi_ap": 172, "wifi_probe": 164}[r["type"]]
+    body_len = {"ble": 84 + body[83] if body[11] & 0x08 else 80, "wifi_ap": 172, "wifi_probe": 164}[r["type"]]
     head = struct.pack("<IBBHqqHH", seq, REC_TYPE[r["type"]], 1, r["boot"], r["first_unix_ms"], r["last_unix_ms"],
                        body_len, 1)
     rec = head + body
@@ -236,7 +245,7 @@ def handle_cmd(req, args):
     if c == "info":
         return {**ok, "info": {"protocol": 1, "device_id": "9f3c00aa11bb22cc", "name": "Sotreus Edge", "vendor": "NetSepio LLC",
                                "vendor_url": "https://netsepio.com", "product_url": "https://sotreus.com",
-                               "mdns_host": "sotreus-96ff.local", "suffix": "96FF", "fw": "0.3.1", "idf": "v6.0.1",
+                               "mdns_host": "sotreus-96ff.local", "suffix": "96FF", "fw": "0.4.0", "idf": "v6.0.1",
                                "hw": "heltec_wifi_lora_32_v3", "boot": 9, "record_size": 256, "record_format": 1,
                                "probe_salt": "00",
                                "caps": {"ble_observation": True, "wifi24_observation": True, "wifi_probe_observation": True,
@@ -245,9 +254,30 @@ def handle_cmd(req, args):
                                         "ota_upload": True, "live_sightings": True, "placement": True,
                                         "ble_full_size": True, "mesh_nodes_paging": True,
                                         "mesh_node_remove": True,
-                                        "mesh_target_fields": True}}}
+                                        "mesh_target_fields": True,
+                                        "crash_report": True, "signed_updates": False,
+                                        "ble_extended": True, "watchlist": True, "backup": True}}}
     if c == "status":
         return {**ok, "status": status(args)}
+    if c in ("watchlist", "watchlist_add", "watchlist_remove"):
+        wl = STATE["watch"]
+        if c == "watchlist_remove":
+            wl[:] = [w for w in wl if w["entry"] != req.get("entry")]
+        if c == "watchlist_add":
+            if req.get("kind") != "drone" and len(req.get("value") or "") < 2:
+                return {"ev": "resp", "ok": False, "error": "value must be an address like aa:bb:cc:dd:ee:ff"}
+            free = min(set(range(17)) - {w["entry"] for w in wl})
+            if free == 16:
+                return {"ev": "resp", "ok": False, "error": "the watchlist is full (16 entries)"}
+            wl.append({"entry": free, "kind": req["kind"], "label": req.get("label") or req.get("value") or "Drone", "alerts": 0,
+                       **({"value": req["value"]} if req.get("value") else {})})
+        return {**ok, "watchlist": wl, "max": 16}
+    if c == "crash":
+        return {**ok, "crash": {"size": 23740, "reason": "the mesh task stopped responding", "task": "esp_timer", "pc": "0x40378a2e",
+                                "backtrace": ["0x40378a2b", "0x4037f0f1"], "elf_sha256": "1f0c9a7be", "this_firmware": True} if STATE["crash"] else None}
+    if c == "crash_erase":
+        STATE["crash"] = False
+        return ok
     if c == "live":
         if cfg["mode"] != "awareness":
             return {"ev": "resp", "ok": False, "error": "not listening (Mesh mode or stopped)"}
@@ -413,6 +443,12 @@ class Handler(BaseHTTPRequestHandler):
             if not a:
                 return self.send(404, {"error": "not found"})
             return self.send(200, (ROOT / a[0]).read_bytes(), a[1])
+        if u.path == "/api/crash":
+            if not self.authed():
+                return self.send(401, {"ok": False, "error": "log in first"})
+            if not STATE["crash"]:
+                return self.send(404, {"ok": False, "error": "no crash report"})
+            return self.send(200, bytes(23740), "application/octet-stream")
         if u.path == "/api/records":
             if not self.authed():
                 return self.send(401, {"ok": False})
@@ -445,6 +481,19 @@ class Handler(BaseHTTPRequestHandler):
             if "id" in req:
                 resp["id"] = req["id"]
             return self.send(200, resp)
+        if u.path in ("/api/backup", "/api/restore"):
+            if not self.authed():
+                return self.send(401, {"ok": False, "error": "log in first"})
+            b = self.body()
+            if len(b.get("passphrase") or "") < 10:
+                return self.send(400, {"ok": False, "error": "the passphrase needs at least 10 characters"})
+            if u.path == "/api/restore":
+                # The mock cannot decrypt: it only accepts the passphrase it was "saved" with.
+                if (b.get("backup") or {}).get("data") != hashlib.sha256(b["passphrase"].encode()).hexdigest():
+                    return self.send(400, {"ok": False, "error": "wrong passphrase, or the file was changed"})
+                return self.send(200, {"ok": True, "restarting": True})
+            return self.send(200, {"sotreus_edge_backup": 1, "edge": "96FF", "firmware": "0.4.0", "saved_unix_ms": int(time.time() * 1000),
+                                   "rounds": 1, "salt": "", "nonce": "", "tag": "", "data": hashlib.sha256(b["passphrase"].encode()).hexdigest()})
         self.send(404, {"error": "not found"})
 
 

@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "cJSON.h"
+#include "esp_app_desc.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
@@ -18,9 +19,14 @@
 #include "lwip/sockets.h"
 #include "psa/crypto.h"
 
+#include "board.h"
 #include "edge_api.h"
 #include "edge_app.h"
+#include "edge_backup.h"
 #include "edge_config.h"
+#include "edge_crash.h"
+#include "edge_health.h"
+#include "edge_image.h"
 #include "edge_log.h"
 #include "edge_portal.h"
 #include "edge_records.h"
@@ -215,9 +221,9 @@ static esp_err_t send_error(httpd_req_t *req, const char *status, const char *ms
     return err;
 }
 
-static cJSON *read_json_body(httpd_req_t *req)
+static cJSON *read_json_body(httpd_req_t *req, size_t max)
 {
-    if (req->content_len == 0 || req->content_len > MAX_BODY) return NULL;
+    if (req->content_len == 0 || req->content_len > max) return NULL;
     char *buf = malloc(req->content_len + 1);
     if (!buf) return NULL;
     size_t got = 0;
@@ -284,7 +290,7 @@ static esp_err_t h_login(httpd_req_t *req)
 {
     int64_t t = edge_uptime_ms();
     if (t < s_locked_until) return send_error(req, "429 Too Many Requests", "too many attempts, wait a minute");
-    cJSON *j = read_json_body(req);
+    cJSON *j = read_json_body(req, MAX_BODY);
     const cJSON *pin = j ? cJSON_GetObjectItemCaseSensitive(j, "pin") : NULL;
     const char *want = edge_identity()->access_pin;
     bool ok = cJSON_IsString(pin) && strlen(pin->valuestring) == strlen(want);
@@ -337,7 +343,7 @@ static esp_err_t h_logout(httpd_req_t *req)
 static esp_err_t h_cmd(httpd_req_t *req)
 {
     if (!authorized(req)) return send_error(req, "401 Unauthorized", "log in first");
-    cJSON *j = read_json_body(req);
+    cJSON *j = read_json_body(req, MAX_BODY);
     if (!cJSON_IsObject(j)) {
         cJSON_Delete(j);
         return send_error(req, "400 Bad Request", "body must be a JSON object up to 4 KB");
@@ -406,6 +412,79 @@ static esp_err_t h_records(httpd_req_t *req)
     return err;
 }
 
+/* The crash report as ESP-IDF stores it: an ELF core file for `idf.py coredump-info`. */
+static esp_err_t h_backup(httpd_req_t *req)
+{
+    if (!authorized(req)) return send_error(req, "401 Unauthorized", "log in first");
+    cJSON *j = read_json_body(req, MAX_BODY);
+    const char *why = NULL;
+    char *file = edge_backup_make(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(j, "passphrase")), &why);
+    cJSON_Delete(j);
+    if (!file) return send_error(req, "400 Bad Request", why);
+    common_headers(req);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"sotreus-edge-backup.json\"");
+    esp_err_t err = httpd_resp_sendstr(req, file);
+    free(file);
+    return err;
+}
+
+static esp_err_t h_restore(httpd_req_t *req)
+{
+    if (!authorized(req)) return send_error(req, "401 Unauthorized", "log in first");
+    if (edge_health_on_trial()) return send_error(req, "409 Conflict", "still checking the last update; try again in two minutes");
+    cJSON *j = read_json_body(req, EDGE_BACKUP_FILE_MAX);
+    cJSON *file = cJSON_GetObjectItemCaseSensitive(j, "backup");
+    if (!cJSON_IsObject(file)) {
+        cJSON_Delete(j);
+        return send_error(req, "400 Bad Request", "this is not a Sotreus Edge backup");
+    }
+    const char *why = edge_backup_restore(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(j, "passphrase")), file,
+                                          cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j, "mesh_identity")));
+    cJSON_Delete(j);
+    if (why) return send_error(req, "400 Bad Request", why);
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddTrueToObject(o, "ok");
+    cJSON_AddTrueToObject(o, "restarting");
+    esp_err_t err = send_json(req, "200 OK", o);
+    cJSON_Delete(o);
+    edge_app_reboot_later(1200);
+    return err;
+}
+
+static esp_err_t h_crash(httpd_req_t *req)
+{
+    if (!authorized(req)) return send_error(req, "401 Unauthorized", "log in first");
+    size_t size = edge_crash_size();
+    if (!size) return send_error(req, "404 Not Found", "no crash report");
+    char *buf = malloc(2048);
+    if (!buf) return send_error(req, "500 Internal Server Error", "out of memory");
+    common_headers(req);
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"sotreus-edge-crash.bin\"");
+    esp_err_t err = ESP_OK;
+    for (size_t off = 0; off < size && err == ESP_OK;) {
+        size_t n = size - off < 2048 ? size - off : 2048;
+        err = edge_crash_read(off, buf, n);
+        if (err == ESP_OK) err = httpd_resp_send_chunk(req, buf, (ssize_t)n);
+        off += n;
+    }
+    free(buf);
+    if (err == ESP_OK) httpd_resp_send_chunk(req, NULL, 0);
+    return err;
+}
+
+/* Names this image's board to the firmware that installs it (edge_image.h). The linker keeps it only because the update
+ * check below uses it. */
+const __attribute__((section(".rodata_custom_desc"))) edge_image_board_t edge_image_board = {
+    .magic = EDGE_IMAGE_BOARD_MAGIC, .hw = EDGE_HW_MODEL};
+
+#if CONFIG_SECURE_SIGNED_ON_UPDATE
+#define OTA_REFUSED "the file is damaged, or not signed with the key of the firmware on this Edge"
+#else
+#define OTA_REFUSED "the file is damaged"
+#endif
+
 static esp_err_t h_ota(httpd_req_t *req)
 {
     if (!authorized(req)) return send_error(req, "401 Unauthorized", "log in first");
@@ -413,20 +492,43 @@ static esp_err_t h_ota(httpd_req_t *req)
     const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
     if (!part || req->content_len > part->size) return send_error(req, "400 Bad Request", "image does not fit");
 
+    if (edge_health_on_trial()) return send_error(req, "409 Conflict", "still checking the last update; try again in two minutes");
     char want_hex[65] = "";
     httpd_req_get_hdr_value_str(req, "X-SHA256", want_hex, sizeof(want_hex));
 
+    char *buf = malloc(4096);
+    if (!buf) return send_error(req, "500 Internal Server Error", "out of memory");
+    /* The start of the file says what it is: refuse the wrong one before touching the flash. */
+    size_t have = 0, head = req->content_len < 4096 ? req->content_len : 4096;
+    while (have < head) {
+        int r = httpd_req_recv(req, buf + have, head - have);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (r <= 0) {
+            free(buf);
+            return ESP_FAIL;
+        }
+        have += (size_t)r;
+    }
+    char version[33];
+    const char *why = edge_image_check((const uint8_t *)buf, have, CONFIG_IDF_FIRMWARE_CHIP_ID,
+                                       esp_app_get_description()->project_name, edge_image_board.hw, version);
+    if (why) {
+        free(buf);
+        return send_error(req, "400 Bad Request", why);
+    }
+
     esp_ota_handle_t ota;
     if (esp_ota_begin(part, OTA_WITH_SEQUENTIAL_WRITES, &ota) != ESP_OK) {
+        free(buf);
         return send_error(req, "500 Internal Server Error", "could not start update");
     }
     psa_crypto_init();
     psa_hash_operation_t hash = PSA_HASH_OPERATION_INIT;
     psa_hash_setup(&hash, PSA_ALG_SHA_256);
 
-    char *buf = malloc(4096);
-    size_t left = req->content_len;
-    esp_err_t err = buf ? ESP_OK : ESP_ERR_NO_MEM;
+    psa_hash_update(&hash, (const uint8_t *)buf, have);
+    size_t left = req->content_len - have;
+    esp_err_t err = esp_ota_write(ota, buf, have);
     while (left > 0 && err == ESP_OK) {
         int r = httpd_req_recv(req, buf, left < 4096 ? left : 4096);
         if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
@@ -452,14 +554,18 @@ static esp_err_t h_ota(httpd_req_t *req)
         esp_ota_abort(ota);
         return send_error(req, "400 Bad Request", "SHA-256 does not match");
     }
-    if (esp_ota_end(ota) != ESP_OK) return send_error(req, "400 Bad Request", "image failed validation");
+    if (esp_ota_end(ota) != ESP_OK) return send_error(req, "400 Bad Request", OTA_REFUSED);
     if (esp_ota_set_boot_partition(part) != ESP_OK) return send_error(req, "500 Internal Server Error", "could not select image");
 
-    edge_record_event(EDGE_EVT_FIRMWARE, got_hex);
+    char detail[128];
+    snprintf(detail, sizeof(detail), "%s installed, SHA-256 %s", version, got_hex);
+    edge_record_event(EDGE_EVT_FIRMWARE, detail);
+    edge_health_note(); /* what works now must work under the new firmware too */
     cJSON *o = cJSON_CreateObject();
     cJSON_AddBoolToObject(o, "ok", true);
     cJSON_AddStringToObject(o, "sha256", got_hex);
-    cJSON_AddStringToObject(o, "note", "restarting into the new firmware; it rolls back if it does not start cleanly");
+    cJSON_AddStringToObject(o, "version", version);
+    cJSON_AddStringToObject(o, "note", "restarting into the new firmware; the Edge goes back by itself if something stops working");
     send_json(req, "200 OK", o);
     cJSON_Delete(o);
     edge_app_reboot_later(1500);
@@ -620,6 +726,9 @@ esp_err_t edge_http_start(void)
         {.uri = "/api/cmd", .method = HTTP_POST, .handler = h_cmd},
         {.uri = "/api/records", .method = HTTP_GET, .handler = h_records},
         {.uri = "/api/ota", .method = HTTP_POST, .handler = h_ota},
+        {.uri = "/api/crash", .method = HTTP_GET, .handler = h_crash},
+        {.uri = "/api/backup", .method = HTTP_POST, .handler = h_backup},
+        {.uri = "/api/restore", .method = HTTP_POST, .handler = h_restore},
         {.uri = "/assets/*", .method = HTTP_GET, .handler = h_asset},
         {.uri = "/ws", .method = HTTP_GET, .handler = h_ws, .is_websocket = true},
     };

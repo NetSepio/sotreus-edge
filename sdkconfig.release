@@ -1,0 +1,8 @@
+# Added to sdkconfig.defaults by tools/release.sh.
+# The firmware is signed, and only accepts updates over Wi-Fi signed with the same key.
+# This is the "no secure boot" variant: nothing is burned into the chip, and USB
+# flashing keeps working with any firmware.
+CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT=y
+CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME=y
+CONFIG_SECURE_SIGNED_ON_UPDATE_NO_SECURE_BOOT=y
+CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=y

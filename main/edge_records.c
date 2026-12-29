@@ -43,6 +43,8 @@ static const char *event_name(uint16_t code)
     case EDGE_EVT_LOG_ERASED: return "log_erased";
     case EDGE_EVT_CONFIG: return "config";
     case EDGE_EVT_FIRMWARE: return "firmware";
+    case EDGE_EVT_BRIEF: return "brief";
+    case EDGE_EVT_WATCH: return "watch";
     default: return "other";
     }
 }
@@ -98,6 +100,11 @@ static bool ad_name(const uint8_t *ad, size_t n, char *out, size_t out_size)
     return false;
 }
 
+static const char *phy_name(uint8_t phy)
+{
+    return phy == 1 ? "1M" : phy == 2 ? "2M" : phy == 3 ? "coded" : "none";
+}
+
 static void ble_json(cJSON *o, const edge_body_ble_t *b)
 {
     add_mac(o, "addr", b->addr);
@@ -110,8 +117,21 @@ static void ble_json(cJSON *o, const edge_body_ble_t *b)
     uint8_t rl = b->rsp_len > 31 ? 31 : b->rsp_len;
     add_hex(o, "adv", b->adv, al);
     if (b->flags & EDGE_BLEF_SCAN_RSP) add_hex(o, "rsp", b->rsp, rl);
+    const edge_body_ble_ext_t *x = (const edge_body_ble_ext_t *)b;
+    uint8_t xl = 0;
+    if (b->flags & EDGE_BLEF_EXTENDED) {
+        xl = x->ext_len > EDGE_BLE_EXT_MAX ? EDGE_BLE_EXT_MAX : x->ext_len;
+        cJSON_AddTrueToObject(o, "extended");
+        cJSON_AddStringToObject(o, "phy", phy_name(x->phy & 0x0f));
+        cJSON_AddStringToObject(o, "phy2", phy_name(x->phy >> 4));
+        if (x->sid != 255) cJSON_AddNumberToObject(o, "sid", x->sid);
+        if (x->tx_power != 127) cJSON_AddNumberToObject(o, "tx_power", x->tx_power);
+        add_hex(o, "ext", x->ext, xl);
+        cJSON_AddBoolToObject(o, "ext_cut", (b->flags & EDGE_BLEF_EXT_CUT) != 0);
+    }
     char name[40];
-    if (ad_name(b->adv, al, name, sizeof(name)) || ad_name(b->rsp, rl, name, sizeof(name))) {
+    if (ad_name(b->adv, al, name, sizeof(name)) || ad_name(b->rsp, rl, name, sizeof(name)) ||
+        (xl && ad_name(x->ext, xl, name, sizeof(name)))) {
         cJSON_AddStringToObject(o, "name", name);
     }
 }

@@ -29,12 +29,15 @@
 #include "edge_records.h"
 #include "edge_time.h"
 #include "edge_util.h"
+#include "edge_watchdog.h"
 #include "edge_wifi.h"
 #include "mesh_admin.h"
 #include "mesh_crypto.h"
+#include "mesh_db.h"
 #include "mesh_mqtt.h"
 #include "mesh_nodes.h"
 #include "mesh_pb_ext.h"
+#include "mesh_policy.h"
 #include "mesh_radio.h"
 #include "mesh_sfdb.h"
 #include "sx1262.h"
@@ -53,7 +56,6 @@ static const char *TAG = "mesh";
 #define MAX_NB          6
 #define MAX_SF_ROUTERS  4
 #define PAX_SLOTS       256
-#define SAVE_EVERY_MS   (15 * 60 * 1000)
 #define RX_CHECK_MS     5000    /* is the radio still receiving? */
 #define RX_RECAL_MS     60000   /* receiver recalibration, as often as Meshtastic */
 
@@ -193,7 +195,8 @@ static node_t *s_nodes;
 static msg_t *s_msgs;
 static wp_t *s_wps;
 static int s_seen_next, s_msg_next;
-static bool s_dirty;
+static bool s_dirty;                     /* something changed since the last save */
+static mesh_save_t s_save;
 
 static bool s_tx_busy;
 static tx_item_t s_tx_cur;
@@ -210,7 +213,7 @@ static int64_t s_util_start;
 static int s_util_idx;
 
 static int64_t s_next_nodeinfo, s_next_position, s_next_telemetry, s_next_neighbor, s_next_range, s_next_pax,
-    s_next_save, s_next_lost, s_pax_reassert;
+    s_next_lost, s_pax_reassert;
 static uint32_t s_range_seq;
 
 static bool s_client_pos;
@@ -236,7 +239,7 @@ static int64_t s_detect_sent;
 
 static struct {
     uint32_t rx_ok, rx_bad, rx_undecoded, rx_dupe, rx_pki, tx_ok, relayed, relay_cancelled, tx_dropped,
-        preambles, headers, ignored, radio_restarts, radio_resets, radio_recals;
+        preambles, headers, ignored, rx_unreadable, radio_restarts, radio_resets, radio_recals;
 } s_st;
 
 static const char *ROLE_NAMES[] = {"CLIENT", "CLIENT_MUTE", "ROUTER", "ROUTER_CLIENT", "REPEATER", "TRACKER",
@@ -490,6 +493,13 @@ static void publish_node(const node_t *n)
 
 /* ---- Messages ----------------------------------------------------------------------- */
 
+/* The owner would miss this change: save it soon, not at the next 15-minute save. */
+static void save_soon(void)
+{
+    s_dirty = true;
+    mesh_save_soon(&s_save, now_ms());
+}
+
 static msg_t *msg_add(void)
 {
     msg_t *m = &s_msgs[s_msg_next];
@@ -498,7 +508,7 @@ static msg_t *msg_add(void)
     m->used = true;
     m->at = now_ms();
     m->at_s = now_unix_s();
-    s_dirty = true;
+    save_soon();
     return m;
 }
 
@@ -696,8 +706,8 @@ static void mqtt_uplink(const uint8_t *frame, size_t len, int ch, bool pki, cons
                         float snr);
 
 /* Encrypts and queues a packet originated here. Caller holds s_lock. */
-static esp_err_t send_data(uint32_t to, int ch_idx, const mt_data_t *d_in, bool want_ack, bool track, uint8_t hop_limit,
-                           uint32_t *out_id, bool *used_pki)
+static esp_err_t send_data_with(uint32_t to, int ch_idx, const mt_data_t *d_in, bool want_ack, bool track,
+                                uint8_t hop_limit, uint32_t *out_id, bool *used_pki, bool allow_pki)
 {
     if (!s_running || !s_region || !s_txq) return ESP_ERR_INVALID_STATE;
     if (!s_cfg.mx.tx_enabled) return ESP_ERR_NOT_ALLOWED;
@@ -719,7 +729,7 @@ static esp_err_t send_data(uint32_t to, int ch_idx, const mt_data_t *d_in, bool 
     uint32_t id = new_packet_id();
     node_t *peer = to != MT_BROADCAST ? node_get(to, false) : NULL;
     /* Direct messages use the recipient's public key when we know it (Meshtastic 2.5+). */
-    bool pki = !s_cfg.mx.licensed && peer && node_key(peer) && n + MESH_PKI_OVERHEAD <= MESH_MAX_PAYLOAD &&
+    bool pki = allow_pki && !s_cfg.mx.licensed && peer && node_key(peer) && n + MESH_PKI_OVERHEAD <= MESH_MAX_PAYLOAD &&
                d.portnum != MT_PORT_TRACEROUTE && d.portnum != MT_PORT_NODEINFO;
     mt_header_t h = {
         .to = to,
@@ -752,6 +762,12 @@ static esp_err_t send_data(uint32_t to, int ch_idx, const mt_data_t *d_in, bool 
     mqtt_uplink(t->buf, t->len, pki ? -1 : ch_idx, pki, &d, true, 0, 0);
     if (s_task) xTaskNotifyGive(s_task);
     return ESP_OK;
+}
+
+static esp_err_t send_data(uint32_t to, int ch_idx, const mt_data_t *d, bool want_ack, bool track, uint8_t hop_limit,
+                           uint32_t *out_id, bool *used_pki)
+{
+    return send_data_with(to, ch_idx, d, want_ack, track, hop_limit, out_id, used_pki, true);
 }
 
 /* Re-sends a stored packet under its original sender and id (store & forward replay). */
@@ -792,6 +808,16 @@ static void send_routing(uint32_t to, uint32_t req_id, int ch, uint32_t error)
     uint8_t rp[8];
     size_t rl = mt_routing_encode_error(error, rp, sizeof(rp));
     send_port(to, ch, MT_PORT_ROUTING, rp, rl, false, req_id, s_cfg.hop_limit);
+}
+
+/* Tells the sender we could not read its packet. On the primary channel, never with keys: a key that does not match is
+ * one reason for the error. */
+static void send_unreadable(uint32_t to, uint32_t req_id, uint32_t error)
+{
+    uint8_t rp[8];
+    size_t rl = mt_routing_encode_error(error, rp, sizeof(rp));
+    mt_data_t d = {.portnum = MT_PORT_ROUTING, .payload = rp, .payload_len = rl, .request_id = req_id};
+    send_data_with(to, 0, &d, false, false, s_cfg.hop_limit, NULL, NULL, false);
 }
 
 /* ---- Own broadcasts ------------------------------------------------------------------ */
@@ -1592,13 +1618,13 @@ static void handle_admin(const mt_header_t *h, int ch, bool pki, const mt_data_t
         if (i == 1) nn->flags &= (uint8_t)~NF_FAV;
         if (i == 2) nn->flags |= NF_IGNORE;
         if (i == 3) nn->flags &= (uint8_t)~NF_IGNORE;
-        s_dirty = true;
+        save_soon();
     }
     if (r->remove_node) {
         node_t *nn = node_get(r->remove_node, false);
         if (nn) {
             memset(nn, 0, sizeof(*nn));
-            s_dirty = true;
+            save_soon();
         }
     }
     if (r->add_contact) {
@@ -1621,12 +1647,12 @@ static void handle_admin(const mt_header_t *h, int ch, bool pki, const mt_data_t
                 nn->flags |= NF_PKC;
                 nn->key_ok = false;
             }
-            s_dirty = true;
+            save_soon();
         }
     }
     if (r->nodedb_reset) {
         memset(s_nodes, 0, MAX_NODES * sizeof(node_t));
-        s_dirty = true;
+        save_soon();
     }
     if (r->factory_device) edge_app_factory_reset_later(3000);
     if (r->reboot_s >= 0) s_reboot_at = t + (int64_t)r->reboot_s * 1000 + 3000;
@@ -1868,6 +1894,7 @@ static bool handle_data(const mt_header_t *h, int ch, bool pki, const mt_data_t 
                 memcpy(n->pubkey, u.public_key, 32);
                 n->flags |= NF_PKC;
                 n->key_ok = false;
+                save_soon(); /* a new contact, or a new key for one */
             }
             s_dirty = true;
             publish_node(n);
@@ -1945,7 +1972,7 @@ static bool handle_data(const mt_header_t *h, int ch, bool pki, const mt_data_t 
             slot->from = h->from;
             slot->at_s = now_unix_s();
             slot->w = w;
-            s_dirty = true;
+            save_soon();
             cJSON *ev = cJSON_CreateObject();
             cJSON_AddStringToObject(ev, "ev", "mesh_waypoint");
             cJSON_AddNumberToObject(ev, "id", w.id);
@@ -1996,6 +2023,11 @@ static bool handle_data(const mt_header_t *h, int ch, bool pki, const mt_data_t 
         if (!for_me || !d->request_id) break;
         mt_routing_t r;
         if (!mt_routing_decode(d->payload, d->payload_len, &r)) break;
+        if (r.has_error && r.error_reason == MESH_ERR_PKI_UNKNOWN_PUBKEY && s_have_keys && !s_cfg.mx.licensed && n &&
+            (!n->last_nodeinfo_reply || now_ms() - n->last_nodeinfo_reply > 60000)) {
+            n->last_nodeinfo_reply = now_ms();
+            send_nodeinfo(h->from, false); /* it does not have our key: send it, so the next message works */
+        }
         for (int i = 0; i < MAX_PENDING; i++) {
             pending_t *p = &s_pending[i];
             if (!p->used || p->id != d->request_id) continue;
@@ -2154,6 +2186,11 @@ static void process_rx(uint8_t *buf, size_t len, int16_t rssi, float snr)
         }
     } else {
         s_st.rx_undecoded++;
+        uint32_t err = mesh_unreadable_error(h.to == s_me, mt_want_ack(&h), h.channel, n && (n->flags & NF_PKC));
+        if (err && s_cfg.mx.tx_enabled) {
+            s_st.rx_unreadable++;
+            send_unreadable(h.from, h.id, err);
+        }
     }
 
     /* ---- relay decision ---- */
@@ -2210,16 +2247,12 @@ static void process_rx(uint8_t *buf, size_t len, int16_t rssi, float snr)
 
 /* ---- Persistence ("meshdb" partition, two alternating 32 KB slots) ---------------------- */
 
-#define DB_MAGIC 0x3248534d /* "MSH2" */
 #define DB_SLOT  0x8000
 
-typedef struct {
-    uint32_t magic;
-    uint32_t gen;
-    uint32_t len;
-    uint32_t crc;
-    uint32_t node_size, msg_size, wp_size;
-} db_hdr_t;
+/* The saved format is these structs: see mesh_db.h before changing one. */
+_Static_assert(MAX_NODES == 64 && MAX_MSGS == 32 && MAX_WAYPOINTS == 16, "a new count needs a new MESH_DB_MAGIC");
+_Static_assert(offsetof(node_t, last_heard_s) == 92 && offsetof(node_t, last_heard_up) == 184 &&
+               offsetof(msg_t, text) + sizeof(((msg_t *)0)->text) <= sizeof(msg_t), "saved fields must not move");
 
 static const esp_partition_t *db_part(void)
 {
@@ -2238,21 +2271,21 @@ static void db_save(void)
     const esp_partition_t *p = db_part();
     if (!p || !s_nodes) return;
     size_t body = MAX_NODES * sizeof(node_t) + MAX_MSGS * sizeof(msg_t) + MAX_WAYPOINTS * sizeof(wp_t);
-    if (sizeof(db_hdr_t) + body > DB_SLOT) {
+    if (sizeof(mesh_db_hdr_t) + body > DB_SLOT) {
         ESP_LOGE(TAG, "mesh state too large to save");
         return;
     }
-    db_hdr_t a = {0}, b = {0};
+    mesh_db_hdr_t a = {0}, b = {0};
     esp_partition_read(p, 0, &a, sizeof(a));
     esp_partition_read(p, DB_SLOT, &b, sizeof(b));
-    uint32_t ga = a.magic == DB_MAGIC ? a.gen : 0, gb = b.magic == DB_MAGIC ? b.gen : 0;
+    uint32_t ga = a.magic == MESH_DB_MAGIC ? a.gen : 0, gb = b.magic == MESH_DB_MAGIC ? b.gen : 0;
     size_t off = ga <= gb ? 0 : DB_SLOT; /* overwrite the older slot */
     for (int i = 0; i < MAX_NODES; i++) { /* never persist derived keys */
         s_nodes[i].key_ok = false;
         memset(s_nodes[i].shared, 0, 32);
     }
-    db_hdr_t h = {.magic = DB_MAGIC, .gen = (ga > gb ? ga : gb) + 1, .len = (uint32_t)body, .crc = db_crc(),
-                  .node_size = sizeof(node_t), .msg_size = sizeof(msg_t), .wp_size = sizeof(wp_t)};
+    mesh_db_hdr_t h = {.magic = MESH_DB_MAGIC, .gen = (ga > gb ? ga : gb) + 1, .len = (uint32_t)body, .crc = db_crc(),
+                       .size = {sizeof(node_t), sizeof(msg_t), sizeof(wp_t)}};
     if (esp_partition_erase_range(p, off, DB_SLOT) != ESP_OK) return;
     size_t o = off + sizeof(h);
     esp_partition_write(p, o, s_nodes, MAX_NODES * sizeof(node_t));
@@ -2262,36 +2295,30 @@ static void db_save(void)
     esp_partition_write(p, o, s_wps, MAX_WAYPOINTS * sizeof(wp_t));
     esp_partition_write(p, off, &h, sizeof(h)); /* header last: a torn write leaves the other slot newest */
     s_dirty = false;
+    mesh_save_done(&s_save, now_ms());
     ESP_LOGI(TAG, "saved %d nodes", node_count());
 }
 
-static bool db_read_slot(const esp_partition_t *p, size_t off, const db_hdr_t *h)
+static bool db_read(void *ctx, size_t off, void *out, size_t len)
 {
-    if (h->magic != DB_MAGIC || h->node_size != sizeof(node_t) || h->msg_size != sizeof(msg_t) ||
-        h->wp_size != sizeof(wp_t)) {
-        return false;
-    }
-    size_t o = off + sizeof(db_hdr_t);
-    esp_partition_read(p, o, s_nodes, MAX_NODES * sizeof(node_t));
-    o += MAX_NODES * sizeof(node_t);
-    esp_partition_read(p, o, s_msgs, MAX_MSGS * sizeof(msg_t));
-    o += MAX_MSGS * sizeof(msg_t);
-    esp_partition_read(p, o, s_wps, MAX_WAYPOINTS * sizeof(wp_t));
-    if (db_crc() == h->crc) return true;
-    memset(s_nodes, 0, MAX_NODES * sizeof(node_t));
-    memset(s_msgs, 0, MAX_MSGS * sizeof(msg_t));
-    memset(s_wps, 0, MAX_WAYPOINTS * sizeof(wp_t));
-    return false;
+    return esp_partition_read(ctx, off, out, len) == ESP_OK;
+}
+
+static bool db_read_slot(const esp_partition_t *p, size_t off, const mesh_db_hdr_t *h)
+{
+    mesh_db_table_t t[MESH_DB_TABLES] = {
+        {s_nodes, sizeof(node_t), MAX_NODES}, {s_msgs, sizeof(msg_t), MAX_MSGS}, {s_wps, sizeof(wp_t), MAX_WAYPOINTS}};
+    return mesh_db_load(h, t, off, DB_SLOT, db_read, (void *)p, esp_rom_crc32_le);
 }
 
 static void db_load(void)
 {
     const esp_partition_t *p = db_part();
     if (!p) return;
-    db_hdr_t a = {0}, b = {0};
+    mesh_db_hdr_t a = {0}, b = {0};
     esp_partition_read(p, 0, &a, sizeof(a));
     esp_partition_read(p, DB_SLOT, &b, sizeof(b));
-    bool a_first = a.magic == DB_MAGIC && (b.magic != DB_MAGIC || a.gen >= b.gen);
+    bool a_first = a.magic == MESH_DB_MAGIC && (b.magic != MESH_DB_MAGIC || a.gen >= b.gen);
     bool ok = a_first ? (db_read_slot(p, 0, &a) || db_read_slot(p, DB_SLOT, &b))
                       : (db_read_slot(p, DB_SLOT, &b) || db_read_slot(p, 0, &a));
     if (!ok) return;
@@ -2562,7 +2589,7 @@ static void do_start(void)
     s_next_neighbor = t + 120000;
     s_next_range = t + 15000;
     s_next_pax = t + (int64_t)s_cfg.mx.pax_interval_s * 1000;
-    s_next_save = t + SAVE_EVERY_MS;
+    mesh_save_init(&s_save, t);
     s_next_lost = t + 30000;
     s_next_rx_check = t + RX_CHECK_MS;
     s_next_rx_recal = t + RX_RECAL_MS;
@@ -2837,10 +2864,7 @@ static void service_periodic(void)
     for (int i = 0; nowu && i < MAX_WAYPOINTS; i++) {
         if (s_wps[i].used && s_wps[i].w.expire && s_wps[i].w.expire < nowu) s_wps[i].used = false;
     }
-    if (s_dirty && t >= s_next_save) {
-        db_save();
-        s_next_save = t + SAVE_EVERY_MS;
-    }
+    if (s_dirty && mesh_save_due(&s_save, t)) db_save();
 }
 
 static uint32_t next_wait_ms(void)
@@ -2858,6 +2882,7 @@ static uint32_t next_wait_ms(void)
 
 static void mesh_task(void *arg)
 {
+    edge_watchdog_feed(EDGE_WATCH_MESH);
     esp_err_t err = sx1262_init(xTaskGetCurrentTaskHandle());
     s_radio_ok = err == ESP_OK;
     if (s_radio_ok) {
@@ -2869,9 +2894,11 @@ static void mesh_task(void *arg)
         /* Awareness boot: the radio sleeps and this task's memory goes back to sensing.
          * Switching to Mesh restarts the Edge. */
         s_task = NULL;
+        edge_watchdog_forget(EDGE_WATCH_MESH);
         vTaskDelete(NULL);
     }
     for (;;) {
+        edge_watchdog_feed(EDGE_WATCH_MESH);
         uint32_t wait = s_running ? next_wait_ms() : 1000;
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait));
         xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -2928,6 +2955,7 @@ void mesh_start(void) { request(REQ_START); }
 void mesh_stop(void) { request(REQ_STOP); }
 void mesh_reload(void) { request(REQ_RELOAD); }
 bool mesh_running(void) { return s_running; }
+bool mesh_radio_present(void) { return s_radio_ok; }
 
 void mesh_save_now(void)
 {
@@ -3052,7 +3080,7 @@ esp_err_t mesh_send_waypoint(const mt_waypoint_t *w_in, uint8_t channel, uint32_
                 slot->from = s_me;
                 slot->at_s = now_unix_s();
                 slot->w = w;
-                s_dirty = true;
+                save_soon();
             }
         }
     }
@@ -3114,7 +3142,7 @@ esp_err_t mesh_node_flags(uint32_t num, int favorite, int ignored)
     if (n) {
         if (favorite >= 0) n->flags = (uint8_t)(favorite ? n->flags | NF_FAV : n->flags & ~NF_FAV);
         if (ignored >= 0) n->flags = (uint8_t)(ignored ? n->flags | NF_IGNORE : n->flags & ~NF_IGNORE);
-        s_dirty = true;
+        save_soon();
     }
     xSemaphoreGive(s_lock);
     return n ? ESP_OK : ESP_ERR_NOT_FOUND;
@@ -3132,7 +3160,7 @@ esp_err_t mesh_node_remove(uint32_t num)
         node_t *n = node_get(num, false);
         if (n) {
             memset(n, 0, sizeof(*n)); /* frees the slot, as Meshtastic's remove_by_nodenum does */
-            s_dirty = true;
+            save_soon();
         } else {
             e = ESP_ERR_NOT_FOUND;
         }
@@ -3264,6 +3292,7 @@ cJSON *mesh_status_json(void)
     cJSON_AddNumberToObject(st, "tx_dropped", s_st.tx_dropped);
     cJSON_AddNumberToObject(st, "preambles", s_st.preambles);
     cJSON_AddNumberToObject(st, "headers", s_st.headers);
+    cJSON_AddNumberToObject(st, "rx_unreadable", s_st.rx_unreadable); /* private messages to us we had no key for */
     cJSON_AddNumberToObject(st, "radio_restarts", s_st.radio_restarts);
     cJSON_AddNumberToObject(st, "radio_resets", s_st.radio_resets);
     cJSON_AddNumberToObject(st, "radio_recalibrations", s_st.radio_recals);

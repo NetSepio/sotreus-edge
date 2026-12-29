@@ -34,6 +34,8 @@ size_t edge_trim_zeros(const uint8_t *body, size_t n);
 int edge_live_row(char *out, size_t cap, const char *kind, const uint8_t addr[6], int rssi_last, int rssi_max,
                   int64_t ago_ms, uint32_t count);
 
+/** Length of the whole AD structures (length, type, data) that fit in `max` bytes: never cuts one in half. */
+size_t edge_ad_fit(const uint8_t *ad, size_t n, size_t max);
 /** FNV-1a 32-bit over salt || data. */
 uint32_t edge_fnv1a(const uint8_t *salt, size_t salt_len, const uint8_t *data, size_t n);
 

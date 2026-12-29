@@ -6,6 +6,13 @@
 #include <string.h>
 
 #include "edge_dns.h"
+#include "edge_health.h"
+#include "edge_image.h"
+#include "edge_seal.h"
+#include "edge_watch_rules.h"
+#include "edge_watchdog.h"
+#include "mesh_db.h"
+#include "mesh_policy.h"
 #include "mesh_crypto.h"
 #include "edge_util.h"
 #include "mesh_nodes.h"
@@ -759,8 +766,339 @@ static void test_node_list(void)
     CHECK(mesh_node_restored_rank(same, none, 2, 0) == -1 && mesh_node_restored_rank(same, none, 2, 1) == -2);
 }
 
+static bool watch_hits(const char *kind, const char *value, const uint8_t addr[6], const char *name, bool drone)
+{
+    edge_watch_entry_t e;
+    if (edge_watch_parse(&e, kind, value, NULL)) return false;
+    edge_watch_heard_t h = {.addr = addr, .name = (const uint8_t *)name, .name_len = name ? strlen(name) : 0, .drone = drone};
+    return edge_watch_matches(&e, &h);
+}
+
+static void test_watchlist(void)
+{
+    static const uint8_t A[6] = {0xaa, 0xbb, 0xcc, 1, 2, 3}, B[6] = {0xaa, 0xbb, 0xcd, 1, 2, 3};
+    CHECK(watch_hits("address", "AA:BB:CC:01:02:03", A, NULL, false));
+    CHECK(!watch_hits("address", "aa:bb:cc:01:02:03", B, NULL, false));
+    CHECK(watch_hits("prefix", "aa:bb:cc", A, NULL, false));
+    CHECK(!watch_hits("prefix", "aa:bb:cc", B, NULL, false));
+    CHECK(watch_hits("name", "tag", A, "My TAG 7", false));
+    CHECK(watch_hits("name", "7x", A, "my tag 7X", false));       /* at the very end */
+    CHECK(!watch_hits("name", "tag 78", A, "my tag 7", false));   /* longer than what is left */
+    CHECK(!watch_hits("name", "tag", A, NULL, false));
+    CHECK(watch_hits("drone", NULL, A, NULL, true));
+    CHECK(!watch_hits("drone", NULL, A, "drone", false));
+
+    edge_watch_entry_t e, f;
+    CHECK(edge_watch_parse(&e, "address", "aa:bb:cc", NULL) != NULL);
+    CHECK(edge_watch_parse(&e, "prefix", "aa:bb:cc:01:02:03", NULL) != NULL);
+    CHECK(edge_watch_parse(&e, "prefix", "aabbccdd", NULL) != NULL);
+    CHECK(edge_watch_parse(&e, "prefix", "aa:bb:zz", NULL) != NULL);
+    CHECK(edge_watch_parse(&e, "name", "x", NULL) != NULL);       /* one letter would match almost everything */
+    CHECK(edge_watch_parse(&e, "name", "a name that is longer than 32 bytes", NULL) != NULL);
+    CHECK(edge_watch_parse(&e, "", "x", NULL) != NULL);
+    CHECK(edge_watch_parse(&e, NULL, NULL, NULL) != NULL);
+    CHECK(edge_watch_parse(&e, "prefix", "AA:BB:CC", "a label far too long for the screen") == NULL);
+    CHECK(strlen(e.label) == 20);
+    char v[33];
+    edge_watch_value(&e, v);
+    CHECK(strcmp(v, "aa:bb:cc") == 0);
+    CHECK(edge_watch_parse(&f, "prefix", v, "other label") == NULL && edge_watch_same(&e, &f)); /* survives a round trip */
+    CHECK(edge_watch_parse(&f, "address", "aa:bb:cc:00:00:00", NULL) == NULL && !edge_watch_same(&e, &f));
+    CHECK(edge_watch_parse(&f, "drone", NULL, NULL) == NULL && strcmp(f.label, "Drone") == 0);
+    memset(&e, 0, sizeof(e));                                     /* a free slot matches nothing */
+    edge_watch_heard_t zero = {.addr = e.addr, .drone = true};
+    CHECK(!edge_watch_matches(&e, &zero));
+
+    CHECK(edge_watch_arrived(0, 5000));
+    CHECK(!edge_watch_arrived(5000, 5000 + EDGE_WATCH_AWAY_MS));
+    CHECK(edge_watch_arrived(5000, 5001 + EDGE_WATCH_AWAY_MS));
+
+    /* advertising data: Remote ID service data, a name, and damaged lengths */
+    static const uint8_t RID[] = {2, 1, 6, 6, 0x16, 0xfa, 0xff, 0x0d, 0, 0, 4, 9, 'a', 'b', 'c'};
+    const uint8_t *nm;
+    size_t nl;
+    CHECK(edge_ad_remote_id(RID, sizeof(RID)));
+    CHECK(!edge_ad_remote_id(RID, 9));                            /* cut in the middle */
+    CHECK(edge_ad_name(RID, sizeof(RID), &nm, &nl) && nl == 3 && memcmp(nm, "abc", 3) == 0);
+    CHECK(!edge_ad_name(RID, sizeof(RID) - 1, &nm, &nl) && nm == NULL && nl == 0);
+    static const uint8_t OTHER[] = {5, 0x16, 0xfa, 0xff, 0x01, 0, 1, 9};
+    CHECK(!edge_ad_remote_id(OTHER, sizeof(OTHER)));
+    CHECK(!edge_ad_name(OTHER, sizeof(OTHER), &nm, &nl));         /* an empty name is no name */
+}
+
+static bool seal_key_is(const char *pass, const char *salt, uint32_t rounds, const char *want)
+{
+    uint8_t key[32];
+    char hex[65];
+    edge_seal_key(key, pass, (const uint8_t *)salt, strlen(salt), rounds, NULL);
+    for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", key[i]);
+    return strcmp(hex, want) == 0;
+}
+
+static int s_pauses;
+static void count_pause(void)
+{
+    s_pauses++;
+}
+
+static void test_seal(void)
+{
+    /* RFC 7914 section 11 (first 32 bytes), and a passphrase longer than one SHA-256 block */
+    CHECK(seal_key_is("passwd", "salt", 1, "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc"));
+    CHECK(seal_key_is("Password", "NaCl", 80000, "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56"));
+    char longpass[101];
+    memset(longpass, 'x', 100);
+    longpass[100] = '\0';
+    CHECK(seal_key_is(longpass, "0123456789abcdef", 3, "1a9ad599dabe5189a3133cd620e870a7fce4d10837175a4eb2e4ecf3c1e8e1da"));
+
+    /* hashing in pieces gives the same as in one go, for every way to cut around the block size */
+    uint8_t in[200], a[32], b[32];
+    for (int i = 0; i < 200; i++) in[i] = (uint8_t)(i * 7);
+    bool same = true;
+    for (size_t len = 0; len <= 200; len += 5) {
+        for (size_t cut = 0; cut <= len; cut++) {
+            mesh_sha256_t c;
+            mesh_sha256_init(&c);
+            mesh_sha256_update(&c, in, cut);
+            mesh_sha256_update(&c, in + cut, len - cut);
+            mesh_sha256_final(&c, b);
+            mesh_sha256(in, len, a);
+            same &= memcmp(a, b, 32) == 0;
+        }
+    }
+    CHECK(same);
+
+    static const char TEXT[] = "{\"settings\":{\"mode\":\"mesh\"}}";
+    uint8_t d[sizeof(TEXT)], sealed[sizeof(TEXT)];
+    edge_seal_t s, t;
+    memset(&s, 0x5a, sizeof(s));
+    memcpy(d, TEXT, sizeof(TEXT));
+    edge_seal(d, sizeof(d), &s, "correct horse", 5000, count_pause);
+    CHECK(s_pauses == 2);
+    memcpy(sealed, d, sizeof(d));
+    CHECK(memcmp(d, TEXT, sizeof(TEXT)) != 0);
+    CHECK(edge_unseal(d, sizeof(d), &s, "correct horse", 5000, NULL) && memcmp(d, TEXT, sizeof(TEXT)) == 0);
+    memcpy(d, sealed, sizeof(d));
+    CHECK(!edge_unseal(d, sizeof(d), &s, "correct horsf", 5000, NULL) && d[0] == 0 && d[5] == 0); /* wiped */
+    memcpy(d, sealed, sizeof(d));
+    CHECK(!edge_unseal(d, sizeof(d), &s, "correct horse", 5001, NULL));
+    memcpy(d, sealed, sizeof(d));
+    d[3] ^= 1;
+    CHECK(!edge_unseal(d, sizeof(d), &s, "correct horse", 5000, NULL));
+    t = s;
+    t.tag[15] ^= 0x80; /* all 16 bytes of the tag count */
+    memcpy(d, sealed, sizeof(d));
+    CHECK(!edge_unseal(d, sizeof(d), &t, "correct horse", 5000, NULL));
+}
+
+static void test_ad_fit(void)
+{
+    /* flags (3 bytes), 16-bit service data (7 bytes), then a long one */
+    static const uint8_t AD[] = {2, 1, 6, 6, 0x16, 0xfa, 0xff, 0x0d, 1, 2, 30, 0xff, 1, 2, 3};
+    CHECK(edge_ad_fit(AD, 10, 31) == 10);
+    CHECK(edge_ad_fit(AD, 10, 9) == 3);                 /* the second one would be cut */
+    CHECK(edge_ad_fit(AD, 10, 2) == 0);
+    CHECK(edge_ad_fit(AD, sizeof(AD), 31) == 10);       /* the last one says 30 bytes but only 4 are there */
+    static const uint8_t PAD[] = {2, 1, 6, 0, 0, 0};
+    CHECK(edge_ad_fit(PAD, sizeof(PAD), 31) == 3);      /* zero padding ends the data */
+    CHECK(edge_ad_fit(PAD, 0, 31) == 0);
+}
+
+static void test_wrong_wire_type(void)
+{
+    static const uint8_t MSG[] = {0x0a, 0x02, 'h', 'i'}; /* field 1 as text, where a number is expected */
+    pr_t r;
+    pf_t f;
+    memset(&f, 0xff, sizeof(f));
+    pr_init(&r, MSG, sizeof(MSG));
+    CHECK(pr_next(&r, &f) == 1 && f.field == 1 && f.v == 0 && f.len == 2);
+}
+
+static void test_save_schedule(void)
+{
+    mesh_save_t s;
+    int64_t t = 1000;
+    mesh_save_init(&s, t);
+    CHECK(!mesh_save_due(&s, t + MESH_SAVE_ROUTINE_MS - 1));
+    CHECK(mesh_save_due(&s, t + MESH_SAVE_ROUTINE_MS)); /* the 15-minute save needs nothing important */
+
+    mesh_save_soon(&s, t);
+    mesh_save_soon(&s, t + 20000); /* a second message does not push the save back */
+    CHECK(!mesh_save_due(&s, t + MESH_SAVE_SOON_MS - 1));
+    CHECK(mesh_save_due(&s, t + MESH_SAVE_SOON_MS));
+    mesh_save_done(&s, t + MESH_SAVE_SOON_MS);
+    CHECK(!mesh_save_due(&s, t + MESH_SAVE_SOON_MS + 1));
+
+    /* a message every 10 s for a day: the flash sees a bounded number of saves, and none waits longer than 10 minutes */
+    mesh_save_init(&s, 0);
+    int saves = 0;
+    int64_t last = 0, longest = 0;
+    for (t = 0; t < 24 * 3600 * 1000LL; t += 10000) {
+        mesh_save_soon(&s, t);
+        if (!mesh_save_due(&s, t)) continue;
+        if (t - last > longest) longest = t - last;
+        last = t;
+        mesh_save_done(&s, t);
+        saves++;
+    }
+    CHECK(saves >= 140 && saves <= 151);
+    CHECK(longest <= MESH_SAVE_REFILL_MS + 10000);
+
+    /* after a quiet hour the burst is back, but not more than the burst */
+    mesh_save_init(&s, 0);
+    for (int i = 0; i < MESH_SAVE_BURST; i++) {
+        mesh_save_soon(&s, i * 40000);
+        CHECK(mesh_save_due(&s, i * 40000 + MESH_SAVE_SOON_MS));
+        mesh_save_done(&s, i * 40000 + MESH_SAVE_SOON_MS);
+    }
+    mesh_save_soon(&s, 300000);
+    CHECK(!mesh_save_due(&s, 330000));
+    t = 330000 + 10 * 3600 * 1000LL;
+    CHECK(mesh_save_due(&s, t));
+    mesh_save_done(&s, t);
+    CHECK(s.left == MESH_SAVE_BURST - 1);
+}
+
+static void test_unreadable(void)
+{
+    CHECK(mesh_unreadable_error(true, true, 0, false) == MESH_ERR_PKI_UNKNOWN_PUBKEY);
+    CHECK(mesh_unreadable_error(true, true, 0, true) == MESH_ERR_NO_CHANNEL);  /* key known, but it did not fit */
+    CHECK(mesh_unreadable_error(true, true, 8, false) == MESH_ERR_NO_CHANNEL); /* a channel we do not have */
+    CHECK(mesh_unreadable_error(false, true, 0, false) == 0);                  /* not for us: stay silent */
+    CHECK(mesh_unreadable_error(true, false, 0, false) == 0);                  /* no answer was asked for */
+}
+
+static void test_watchdog(void)
+{
+    CHECK(!edge_watchdog_silent(EDGE_WATCHDOG_LIMIT_MS, 0));
+    CHECK(edge_watchdog_silent(EDGE_WATCHDOG_LIMIT_MS + 1, 0));
+    CHECK(!edge_watchdog_silent(1000, 1001));                   /* reported in after the clock was read */
+    CHECK(!edge_watchdog_silent(500, 0xffffff00u));             /* the counter wrapped */
+    CHECK(edge_watchdog_silent(EDGE_WATCHDOG_LIMIT_MS, 0xffffff00u));
+}
+
+static void test_health(void)
+{
+    uint32_t all = EDGE_HEALTH_ALWAYS | EDGE_HEALTH_MODE | EDGE_HEALTH_RADIO;
+    CHECK(edge_health_verdict(all, all, 10000) == EDGE_HEALTH_WAIT);
+    CHECK(edge_health_verdict(all, all, EDGE_HEALTH_KEEP_MS) == EDGE_HEALTH_KEEP);
+    CHECK(edge_health_verdict(all & ~EDGE_HEALTH_RADIO, all, 60000) == EDGE_HEALTH_WAIT);
+    CHECK(edge_health_verdict(all & ~EDGE_HEALTH_RADIO, all, EDGE_HEALTH_GIVE_UP_MS) == EDGE_HEALTH_GO_BACK);
+    /* a board whose radio was dead before the update keeps the update */
+    CHECK(edge_health_verdict(all & ~EDGE_HEALTH_RADIO, all & ~EDGE_HEALTH_RADIO, 40000) == EDGE_HEALTH_KEEP);
+    /* nothing noted (updated from 0.3): web, Bluetooth and the log are still required */
+    CHECK(edge_health_verdict(EDGE_HEALTH_ALWAYS, 0, 40000) == EDGE_HEALTH_KEEP);
+    CHECK(edge_health_verdict(all & ~EDGE_HEALTH_WEB, 0, EDGE_HEALTH_GIVE_UP_MS) == EDGE_HEALTH_GO_BACK);
+    char s[96];
+    edge_health_names(EDGE_HEALTH_WEB | EDGE_HEALTH_RADIO, s, sizeof(s));
+    CHECK(strcmp(s, "web server, LoRa radio") == 0);
+    edge_health_names(0x1f, s, 16);
+    CHECK(strcmp(s, "web server") == 0);
+}
+
+static void test_image(void)
+{
+    uint8_t img[EDGE_IMAGE_HEAD];
+    char v[33];
+    memset(img, 0, sizeof(img));
+    img[0] = 0xe9;
+    img[12] = 9;
+    memcpy(img + 32, "\x32\x54\xcd\xab", 4);
+    memcpy(img + 48, "0.3.1", 5);
+    memcpy(img + 80, "sotreus-edge", 12);
+    CHECK(edge_image_check(img, sizeof(img), 9, "sotreus-edge", "heltec", v) == NULL); /* before 0.4: no board named */
+    CHECK(strcmp(v, "0.3.1") == 0);
+    edge_image_board_t b = {.magic = EDGE_IMAGE_BOARD_MAGIC, .hw = "heltec"};
+    memcpy(img + 288, &b, sizeof(b));
+    CHECK(edge_image_check(img, sizeof(img), 9, "sotreus-edge", "heltec", v) == NULL);
+    CHECK(edge_image_check(img, sizeof(img), 9, "sotreus-edge", "heltec_v4", v) != NULL);
+    CHECK(edge_image_check(img, sizeof(img), 9, "other", "heltec", v) != NULL);
+    CHECK(edge_image_check(img, sizeof(img), 13, "sotreus-edge", "heltec", v) != NULL);
+    CHECK(edge_image_check(img, sizeof(img) - 1, 9, "sotreus-edge", "heltec", v) != NULL);
+    img[0] = 'P';
+    CHECK(edge_image_check(img, sizeof(img), 9, "sotreus-edge", "heltec", v) != NULL);
+}
+
+/* ---- Saved mesh state across firmware versions ---- */
+static uint8_t db_flash[4096];
+static bool db_flash_read(void *ctx, size_t off, void *out, size_t len)
+{
+    (void)ctx;
+    if (off + len > sizeof(db_flash)) return false;
+    memcpy(out, db_flash + off, len);
+    return true;
+}
+static uint32_t db_sum(uint32_t c, const uint8_t *d, uint32_t n)
+{
+    while (n--) c = c * 31 + *d++ + 1;
+    return c;
+}
+static void db_write(size_t off, const uint32_t size[3], const size_t count[3])
+{
+    mesh_db_hdr_t h = {.magic = MESH_DB_MAGIC, .gen = 1, .size = {size[0], size[1], size[2]}};
+    uint8_t *p = db_flash + off + sizeof(h);
+    for (int i = 0; i < 3; i++) {
+        for (size_t k = 0; k < count[i]; k++) {
+            for (size_t j = 0; j < size[i]; j++) *p++ = (uint8_t)(1 + i * 64 + k * 16 + j % 16);
+        }
+        h.len += (uint32_t)(size[i] * count[i]);
+    }
+    h.crc = db_sum(0, db_flash + off + sizeof(h), h.len);
+    memcpy(db_flash + off, &h, sizeof(h));
+}
+static void test_saved_state(void)
+{
+    static const size_t N[3] = {4, 3, 2};
+    uint8_t a[4][24], b[3][16], c[2][40];
+    mesh_db_table_t t[3] = {{a, 24, 4}, {b, 16, 3}, {c, 40, 2}};
+    mesh_db_hdr_t h;
+    const size_t OFF = 512, SLOT = 2048;
+    /* same, older (shorter) and newer (longer) records, mixed */
+    static const uint32_t S[][3] = {{24, 16, 40}, {16, 16, 32}, {32, 24, 48}, {16, 24, 40}};
+    for (size_t v = 0; v < sizeof(S) / sizeof(S[0]); v++) {
+        memset(a, 0xee, sizeof(a)), memset(b, 0xee, sizeof(b)), memset(c, 0xee, sizeof(c));
+        db_write(OFF, S[v], N);
+        memcpy(&h, db_flash + OFF, sizeof(h));
+        CHECK(mesh_db_load(&h, t, OFF, SLOT, db_flash_read, NULL, db_sum));
+        bool ok = true;
+        for (int i = 0; i < 3; i++) {
+            for (size_t k = 0; k < N[i]; k++) {
+                for (size_t j = 0; j < t[i].size; j++) {
+                    uint8_t want = j < S[v][i] ? (uint8_t)(1 + i * 64 + k * 16 + j % 16) : 0;
+                    ok = ok && ((uint8_t *)t[i].rows)[k * t[i].size + j] == want;
+                }
+            }
+        }
+        CHECK(ok);
+    }
+    /* damage: refused, and nothing half-read is left behind */
+    db_flash[OFF + sizeof(h) + 100] ^= 1;
+    CHECK(!mesh_db_load(&h, t, OFF, SLOT, db_flash_read, NULL, db_sum));
+    CHECK(a[0][0] == 0 && b[2][15] == 0 && c[1][39] == 0);
+    db_flash[OFF + sizeof(h) + 100] ^= 1;
+    CHECK(mesh_db_load(&h, t, OFF, SLOT, db_flash_read, NULL, db_sum));
+    CHECK(!mesh_db_load(&h, t, OFF, sizeof(h) + h.len - 1, db_flash_read, NULL, db_sum)); /* would leave the slot */
+    mesh_db_hdr_t bad = h;
+    bad.size[0] = MESH_DB_RECORD_MAX + 1;
+    CHECK(!mesh_db_hdr_ok(&bad, t, SLOT));
+    bad = h, bad.len--;
+    CHECK(!mesh_db_hdr_ok(&bad, t, SLOT));
+    bad = h, bad.magic = 0xffffffff;
+    CHECK(!mesh_db_hdr_ok(&bad, t, SLOT));
+}
+
 int main(void)
 {
+    test_watchlist();
+    test_seal();
+    test_ad_fit();
+    test_wrong_wire_type();
+    test_save_schedule();
+    test_unreadable();
+    test_watchdog();
+    test_health();
+    test_image();
+    test_saved_state();
     test_node_list();
     test_frequency();
     test_channel_hash();

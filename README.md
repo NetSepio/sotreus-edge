@@ -63,15 +63,24 @@ main/
   edge_ble.*        NimBLE: GATT link, passkey pairing, observer scan
   edge_wifi.*       STA/AP link policy, promiscuous capture, channel hopping
   edge_http.*       HTTP API, WebSocket, setup page, OTA upload
+  edge_image.*      checks a firmware file before it is written
+  edge_health*      two-minute trial of new firmware, going back when it fails
+  edge_watchdog.*   restarts the Edge when the mesh or sensing task hangs
+  edge_crash.*      the crash report: summary, download, erase
+  edge_watch*       on-device watchlist and its alerts
+  edge_backup.*, edge_seal.*  encrypted settings backup
   edge_api.*        JSON command dispatcher shared by BLE / HTTP / WS
   edge_events.*     live NDJSON event fan-out
   ui.*, ssd1306.*   OLED screens, PRG button, LED
   mesh/             SX1262 driver, Meshtastic-compatible mesh, protobuf, region math,
-                    X25519 / AES-CCM for PKI direct messages
+                    X25519 / AES-CCM for PKI direct messages, when to save, saved-data loader
   web/index.html    setup page served by the Edge
 docs/protocol.md    app <-> Edge protocol, record format, Meshtastic scope, Context feeds
 tests/host/         host unit tests for the pure-C modules
 tools/mock_edge.py  fake Edge for developing the setup page
+tools/check_page.py, tools/check_image.py  checks used by CI and the release script
+tools/release.sh    builds a signed release
+.github/workflows   host tests, page check and firmware build on every push
 tools/context-relay Cloudflare Worker the browser can use for three Context feeds
 ```
 
@@ -104,6 +113,11 @@ source ~/.espressif/tools/activate_idf_v6.0.1.sh
 idf.py build
 ```
 
+`sdkconfig` is your local copy of the settings in `sdkconfig.defaults` and
+is not updated when those change. After pulling a version that changes them
+(0.4.0 turns on Bluetooth 5), delete `sdkconfig` once and build again. The
+build stops with a message if the Bluetooth 5 options are missing.
+
 Connect the board over USB-C (it shows up as `/dev/cu.usbserial-*` on macOS),
 then:
 
@@ -127,6 +141,62 @@ SX1262):
 ```bash
 make -C tests/host test
 ```
+
+GitHub Actions runs the same tests, checks the setup page and builds the
+firmware on every push and pull request.
+
+### Signed releases
+
+A normal build is unsigned and accepts any firmware made for this board. A
+release build is signed, and an Edge running one only installs updates signed
+with the same key. Signing protects updates sent through the setup page. It
+does not stop someone who has the board and a USB cable, because Secure Boot
+stays off.
+
+Create the key once. Keep a copy somewhere safe and never commit it (`*.pem`
+is ignored by git). Without it, Edges that run signed firmware can only be
+updated over USB:
+
+```bash
+espsecure generate-signing-key --version 2 --scheme rsa3072 release_signing_key.pem
+```
+
+Then build a release into `build-release/`:
+
+```bash
+sh tools/release.sh
+```
+
+`EDGE_SIGNING_KEY` can name a key kept elsewhere. Unsigned firmware accepts
+the first signed release, so existing Edges move over with a normal update.
+
+### Updating an Edge
+
+Upload `sotreus-edge.bin` under Settings › Firmware update. The Edge:
+
+1. refuses a file for another chip, board or project before writing anything,
+   and a damaged or wrongly signed file before switching to it;
+2. restarts into the new firmware and watches it for up to two minutes: setup
+   page, Bluetooth, record log, and the sensing or mesh task with its radio
+   must all work;
+3. keeps it once everything has worked for 30 seconds, or goes back to the
+   previous firmware by itself. The setup page says so when that happened.
+
+Settings, nodes and messages are kept across updates in both directions from
+0.4.0 on: newer firmware fills in what older data lacks. Firmware 0.3.1 and
+older resets settings blobs whose size it does not know.
+
+### Crash reports
+
+When the Edge restarts because of an error it keeps a report. Download it
+under Settings › Crash report and decode it with the `.elf` of the same build:
+
+```bash
+esp-coredump --chip esp32s3 info_corefile --core-format raw --core sotreus-edge-crash.bin build/sotreus-edge.elf
+```
+
+The report is a copy of memory and can contain messages, network names and
+keys.
 
 ## First use
 
@@ -178,6 +248,20 @@ mode:
   the restart into Mesh, asks who may administer the Edge over the air.
 - **Observations** appears in Awareness mode only; **Mesh** in Mesh mode
   only. Settings show only the current mode's options.
+- **Watchlist** (Observations): devices by address, makers by the start of an
+  address, names containing a text, or any drone sending Remote ID; up to 16.
+  When one arrives, the Edge itself wakes its screen for 30 s, blinks the LED
+  fast, and stores an event, with or without a phone. Heard again after 5
+  quiet minutes counts as a new arrival. **PRG** hides the alert. Names a
+  Wi-Fi client asks for are not matched, since they are only kept hashed.
+  Works in Awareness mode only.
+- **Backup and restore** (Settings) puts every setting into one file,
+  encrypted on the Edge with your passphrase: channels and keys, Wi-Fi
+  networks with passwords, placement, modules, watchlist, Context options and
+  the mesh identity. Not in it: records, messages, known nodes, paired phones
+  and the PIN. Restoring checks the whole file first. It takes over the mesh
+  identity only if you say so, because two devices with one identity break
+  each other's messages.
 - **Context** appears only when the Edge has joined a network in station
   mode and the browser can reach the internet. It mirrors the app's Context
   screen:
@@ -331,7 +415,7 @@ Verified on a board:
   20+ networks, in both modes
 * Captive-portal DNS answers (host-tested). The DNS responder starts on the
   access point.
-* Free heap with Wi-Fi joined: Awareness about 80 KB (low point about 65 KB).
+* Free heap with Wi-Fi joined in 0.3.1: Awareness about 80 KB (low point about 65 KB).
   Mesh with its tables, store & forward and an MQTT connection: about 58 KB.
   During the TLS handshake to `mqtt.meshtastic.org:8883` the low point was
   33 KB.
@@ -345,6 +429,21 @@ Verified on a board:
   about 28 ms, leaves the radio's settings as they were, and sending still
   works after it.
 * Nodes saved by 0.3.1 load, and names, keys and favourites survive a restart.
+* Firmware trial (0.4.0): firmware whose Bluetooth was broken on purpose went
+  back to the previous version by itself after two minutes, with settings kept
+  and the setup page told; working firmware was kept after 30 s.
+* Signed updates: unsigned firmware installs the signed release; the signed
+  release refuses an unsigned file and one signed with another key, and
+  accepts its own.
+* A mesh or sensing task frozen on purpose: the Edge restarts, the crash report
+  names the task, and decoding it shows the exact line. A node marked as
+  favourite 35 s before the freeze was still there afterwards.
+* A private message that cannot be read (a made-up packet) queues the "unknown
+  key" answer and node info, at most once a minute per sender.
+* Backup and restore: about 2 s each. A wrong passphrase changes nothing.
+* Bluetooth 5 scanning alongside normal scanning: as many reports as before.
+  It costs about 9 KB of heap: about 58 KB stays free in Awareness, 46 KB in
+  Mesh.
 * Setup page served gzipped from the Edge. MapLibre (211 KB) loads in about
   2 s over Wi-Fi.
 * `sotreus-96ff.local` resolves; `_sotreus._tcp` is browsable.
@@ -381,7 +480,10 @@ Not yet verified:
   links, and AdminMessage / ServiceEnvelope / StoreAndForward round trips).
 * The Context relay on Cloudflare itself. Its code was run locally under
   Node against the live feeds.
-* OTA upload
+* Uploading firmware, backing up and restoring from a browser (the steps
+  behind them are verified above), and downloading a crash report there
+* Hearing a real Bluetooth 5 extended or long-range advertiser: none was in
+  range. A phone pairing and reconnecting with 0.4.0.
 * Radio upkeep: receiving packets from another node before and after a
   recalibration, and the effect on a receiver whose gain is really stuck
 * Replacing nodes in a full node list (host-tested)

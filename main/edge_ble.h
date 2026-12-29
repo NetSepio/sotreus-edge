@@ -72,3 +72,5 @@ void edge_ble_close(uint32_t wait_ms);
 esp_err_t edge_ble_forget_all(void);
 
 void edge_ble_get_info(edge_ble_info_t *out);
+/** The Bluetooth host and controller are up. */
+bool edge_ble_ready(void);

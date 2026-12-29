@@ -99,11 +99,43 @@ PHY and data-length changes.
 * `GET /assets/<file>`: the map, chart and orbit libraries and the fonts,
   versioned and gzip-encoded, cached for a year.
 * `POST /api/ota` (Bearer) takes a firmware `.bin` as the body, with an
-  optional `X-SHA256` header. The Edge checks the hash and image, switches
-  slots and restarts. A new image that does not run cleanly for 30 s rolls
-  back.
+  optional `X-SHA256` header. The Edge refuses an image for another chip,
+  board or project before writing it, then checks the hash, the image and, on
+  signed firmware, the signature, switches slots and restarts. The new image
+  is on trial (`status.firmware.on_trial`): it is kept once the setup page,
+  Bluetooth, the record log and the task and radio of the current mode have
+  all worked for 30 s, and the Edge goes back to the previous image after
+  120 s otherwise (`status.firmware.went_back_from` names the failed
+  version). Uploads and restores during a trial get 409.
+* `GET /api/crash` (Bearer): the stored crash report as a raw ESP-IDF core
+  dump, or 404. It can contain message text, network names and keys.
+* `POST /api/backup` (Bearer) with `{"passphrase":"<10-128 bytes>"}` returns
+  the settings backup file (see "Backup file"). Takes a few seconds.
+* `POST /api/restore` (Bearer) with
+  `{"passphrase":"…","mesh_identity":<bool>,"backup":<the file's object>}`
+  checks the whole backup, replaces the settings with it and restarts.
+  `mesh_identity` also takes the node number, names and key pair. On error
+  (400) nothing was changed, unless the message says that only part could be
+  saved.
 * Sessions live in RAM. They end at reboot, on `POST /api/logout`, or when
   the PIN changes.
+
+#### Backup file
+
+```json
+{"sotreus_edge_backup":1,"edge":"1A2B","firmware":"0.4.0","saved_unix_ms":0,
+ "rounds":30000,"salt":"…","nonce":"…","tag":"…","data":"…"}
+```
+
+`salt` (16 bytes), `nonce` (13), `tag` (16) and `data` are base64. The key is
+PBKDF2-HMAC-SHA256 of the passphrase with `salt` and `rounds`, 32 bytes.
+`data` is AES-256-CCM with a 2-byte length field, a 16-byte tag and the
+additional data `sotreus-edge-backup-1`. Inside is JSON: `settings` (the
+`config` object of section 6, plus `mesh.mqtt.password`), `wifi` (`ssid`,
+`password`), `mesh_key` (private key, base64), `watchlist` (`kind`, `value`,
+`label`), `ctx` and `tz_offset_min`. `saved_unix_ms` is 0 when the clock was
+not set. A client that holds the PIN can make a backup, so it can also read
+the saved Wi-Fi passwords this way.
 
 ## 2. Commands
 
@@ -122,7 +154,7 @@ should always send the new field too (`waypoint_id: 0` for a new waypoint).
 | cmd | Parameters | Result |
 |---|---|---|
 | `info` | | `info` (section 5) |
-| `status` | | `status`: uptime, clock, battery (`present`, `source`: `battery` \| `usb` \| `unknown`; `mv` and `percent_approx` only when present), link, ble, awareness, log, mesh. `present` needs about 5 minutes of steady readings (a charger with no cell behind it wanders). Until then `source` is `usb` if the readings already wander, else `unknown` |
+| `status` | | `status`: uptime, clock, battery (`present`, `source`: `battery` \| `usb` \| `unknown`; `mv` and `percent_approx` only when present), link, ble, awareness, log, mesh. `present` needs about 5 minutes of steady readings (a charger with no cell behind it wanders). Until then `source` is `usb` if the readings already wander, else `unknown`. Also `firmware` (`on_trial`, `went_back_from?`), `crash_report` (a report is stored), and `awareness.ble_extended` / `ble_coded`: reports from Bluetooth 5 extended advertising, and those heard on the long-range PHY |
 | `get_config` | | `config` (section 6) |
 | `set_config` | `config`: partial config object | new `config`; applies without a restart, except a mode change |
 | `set_mode` | `mode`: `awareness` \| `mesh` | new `config`; the Edge restarts into that mode about 2.5 s later (HTTP sessions end) |
@@ -141,6 +173,11 @@ should always send the new field too (`waypoint_id: 0` for a new waypoint).
 | `log_erase` | `confirm: true` | erases every record in the background (sequence numbers never repeat) |
 | `watch` | `kind`: `ble` \| `wifi`, `addr`, `seconds ≤ 600` | streams `rssi` events for one device (proximity check) |
 | `unwatch` | | |
+| `watchlist` | | `watchlist`: entries as `entry` (number), `kind`, `value` (not for `drone`), `label`, `heard_ago_s` (absent when not heard since the start), `alerts` (since the start); `max`. Needs `caps.watchlist` |
+| `watchlist_add` | `kind`: `address` \| `prefix` \| `name` \| `drone`; `value`: an address, its first three bytes (`aa:bb:cc`), or 2-32 bytes of a Bluetooth or network name (any case); optional `label` (≤ 20 bytes, shown on the display) | the new `watchlist`. The same `kind` and `value` again only changes the label |
+| `watchlist_remove` | `entry` | the new `watchlist` |
+| `crash` | | `crash`: `null`, or `size`, `reason`, `task`, `pc`, `backtrace`, `elf_sha256`, `this_firmware`. Needs `caps.crash_report` |
+| `crash_erase` | | deletes the crash report |
 | `live` | optional `offset` (default 0), optional `limit` (1-100, default 100) | `rows`: open sightings as `[kind, addr, rssi_last, rssi_max, ago_ms, count]`, strongest `rssi_last` first; `kind` is `ble`, `wifi_ap` or `wifi_probe`; `ago_ms` is how long ago the Edge last heard it, measured on the Edge. Also `total`, `next` (offset of the next page, `null` on the last), `uptime_ms`. Error while awareness is not running (Mesh mode). Needs `caps.live_sightings`. |
 | `mesh_send` | `text` (1-200 bytes), `to` (`broadcast` \| `!aabbccdd` \| number), `channel`, `want_ack`, optional `reply_id`, optional `reaction: true` (the text is one emoji reacting to `reply_id`) | `packet_id`; delivery arrives as `mesh_tx` events. Direct messages to a node whose key is known go PKI-encrypted. |
 | `mesh_canned` | `index` | sends that quick message on the primary channel; `packet_id` |
@@ -177,6 +214,7 @@ should always send the new field too (`waypoint_id: 0` for a new waypoint).
 | `obs` | a record was written | WebSocket: a binary frame with the raw record. Bluetooth: `seq`, `type`; read it with `sync` (not sent during a hand-off, when the record itself arrives on the records characteristic). |
 | `seen` | a device was first heard in a new sighting window | `kind`, `addr`, `rssi`, `label?`, `uptime_ms`, `body?`: base64 of the record body this window would be written with now (section 4 layout for `kind`, trailing zero bytes trimmed; pad with zeros to decode). Lets the app classify a device when it is first heard. |
 | `rssi` | during `watch`, at most 4 Hz | `kind`, `addr`, `rssi`, `channel?`, `uptime_ms`, `unix_ms?` |
+| `watch_alert` | something on the watchlist arrived: first heard, or heard again after 5 quiet minutes | `entry`, `label`, `heard`: `BLE` \| `Wi-Fi` \| `Probe`, `addr`, `name?`, `rssi`. Also stored as a type 5 record |
 | `mode` | a mode change was saved | `mode`, `restarting: true` |
 | `stream` | the phone hand-off started or stopped | `state` (`started` / `stopped`), `reason` |
 | `mesh_admin` | a remote admin request arrived | `from`, `request` (AdminMessage field), `outcome` (`answered`, `applied`, `refused`, …) |
@@ -312,12 +350,23 @@ not distance or direction.
 | 6 | 1 | address type: 0 public, 1 random |
 | 7 | 1 | last PDU: 0 ADV_IND, 1 ADV_DIRECT_IND, 2 ADV_SCAN_IND, 3 ADV_NONCONN_IND |
 | 8 | 3 | RSSI last / max / min (int8, dBm) |
-| 11 | 1 | flags: 0x02 has scan response, 0x04 connectable |
+| 11 | 1 | flags: 0x02 has scan response, 0x04 connectable, 0x08 extended (the fields from 80 on are present), 0x10 the device sent more data than fits |
 | 12 | 4 | advertising reports in the window |
 | 16 | 1 | adv length |
 | 17 | 1 | scan-response length |
 | 18 | 31 | last advertising data (raw AD structures) |
 | 49 | 31 | last scan response |
+| 80 | 1 | extended only: PHY, low 4 bits primary, high 4 bits secondary: 0 none, 1 = 1M, 2 = 2M, 3 = coded (long range) |
+| 81 | 1 | advertising set id, 255 = none |
+| 82 | 1 | transmit power (int8, dBm), 127 = unknown |
+| 83 | 1 | extended data length |
+| 84 | 140 | extended advertising data (raw AD structures) |
+
+Bluetooth 5 extended advertising (`caps.ble_extended`) sends more than 31
+bytes, or uses the long-range PHY. The first 80 bytes keep their meaning, so a
+client that does not know flag 0x08 still reads address, signal and the whole
+AD structures that fit into the 31 bytes. JSON views add `extended`, `phy`,
+`phy2`, `sid`, `tx_power`, `ext` and `ext_cut`.
 
 The raw AD bytes go to the phone so its signature catalogue can classify
 them. The Edge does not classify.
@@ -390,7 +439,7 @@ Reserved for Edges with a GNSS receiver (`caps.gnss`); this firmware never write
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 2 | code: 1 boot, 2 mode, 3 time set, 4 log erased, 5 config, 6 firmware, 7 brief sightings counted |
+| 0 | 2 | code: 1 boot, 2 mode, 3 time set, 4 log erased, 5 config, 6 firmware, 7 brief sightings counted, 8 watchlist arrival |
 | 2 | 1 | detail length |
 | 3 | 221 | detail text |
 
@@ -400,14 +449,18 @@ Static for a boot, so it is safe for long BLE reads:
 
 ```json
 {"protocol":1,"device_id":"9f3c…","name":"Sotreus Edge","vendor":"NetSepio LLC",
- "vendor_url":"https://netsepio.com","product_url":"https://sotreus.com","mdns_host":"sotreus-1a2b.local","suffix":"1A2B","fw":"0.3.1",
+ "vendor_url":"https://netsepio.com","product_url":"https://sotreus.com","mdns_host":"sotreus-1a2b.local","suffix":"1A2B","fw":"0.4.0",
  "idf":"v6.0.1","hw":"heltec_wifi_lora_32_v3","boot":12,"record_size":256,"record_format":1,
  "probe_salt":"…","caps":{"ble_observation":true,"wifi24_observation":true,
  "wifi_probe_observation":true,"gnss":false,"local_storage":true,"firmware_switching":false,
  "meshtastic_mode":true,"lora":true,"display":true,"battery":true,"ota_upload":true,
  "live_sightings":true,"placement":true,"ble_full_size":true,"mesh_nodes_paging":true,"mesh_node_remove":true,
- "mesh_target_fields":true}}
+ "mesh_target_fields":true,"crash_report":true,"signed_updates":false,"ble_extended":true,
+ "watchlist":true,"backup":true}}
 ```
+
+`signed_updates` is true on firmware that only installs updates signed with its
+own key.
 
 `firmware_switching` is false because mesh mode is built in. It is not a
 second firmware.
@@ -525,6 +578,12 @@ Covered:
 * **PKI.** An X25519 key pair is made on first boot and sent in node info.
   Direct messages to and from nodes whose key is known use
   `SHA-256(X25519)` keys and AES-CCM (8-byte tag, 4-byte extra nonce).
+* **Unreadable messages.** A private message for this Edge that it cannot
+  read is answered with Meshtastic's `PKI_UNKNOWN_PUBKEY` (35) or `NO_CHANNEL`
+  (6) error, so the sender sees why instead of waiting, and
+  `mesh_status.counters.rx_unreadable` counts it. When another node sends
+  error 35 back, the Edge sends its node info with the key, at most once a
+  minute per node.
 * **Routing.** Managed flooding with Meshtastic's SNR-weighted contention
   window, next-hop learning from ACKs, every 2.7 role (including
   `CLIENT_BASE`) and rebroadcast mode, hop limits kept between favourite
@@ -577,7 +636,9 @@ Covered:
 * **Channel links.** Export and import of `https://meshtastic.org/e/#…`,
   including MQTT uplink/downlink flags.
 * **Persistence.** Nodes, messages and waypoints are saved to the `meshdb`
-  partition every 15 minutes and before a restart.
+  partition: messages, new nodes, keys and favourites about 30 s after they
+  change (with a limit that protects the flash), the rest every 15 minutes,
+  and everything before a planned restart.
 * **Full node list.** The list holds 64 nodes. When it is full, a new node
   replaces one known only by number, then one without a public key, then the
   one unheard for longest. Favourites are never replaced. The "last heard"
@@ -610,13 +671,12 @@ Not covered:
   (37), paging (38), critical alerts (port 11), ack proofs, waypoint geofence
   alerts, and telemetry other than device metrics (air quality, power,
   health, local stats). The status message and traffic management module
-  settings are accepted but have no effect. No `PKI_UNKNOWN_PUBKEY` error is
-  sent when a direct message cannot be decrypted.
+  settings are accepted but have no effect.
 * Partly covered: the serial bridge has text mode only; notifications drive
   the LED or one GPIO (no buzzer, vibration or ringtone); no power saving,
   smart position broadcast, external GPS or I2C sensors; no NTP server
-  choice, static IP, syslog or mesh over local Wi-Fi; no settings backup or
-  restore; "mute node" is accepted but has no effect.
+  choice, static IP, syslog or mesh over local Wi-Fi; no settings backup in
+  Meshtastic's own format; "mute node" is accepted but has no effect.
 
 Its node number is random, not derived from a hardware address.
 

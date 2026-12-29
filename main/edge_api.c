@@ -18,6 +18,9 @@
 #include "edge_ble.h"
 #include "edge_battery.h"
 #include "edge_config.h"
+#include "edge_crash.h"
+#include "edge_health.h"
+#include "edge_watchlist.h"
 #include "edge_meshmod.h"
 #include "edge_stream.h"
 #include "edge_log.h"
@@ -234,6 +237,15 @@ cJSON *edge_api_info_json(void)
     cJSON_AddTrueToObject(caps, "mesh_nodes_paging"); /* `mesh_nodes` takes offset/limit */
     cJSON_AddTrueToObject(caps, "mesh_node_remove");  /* `mesh_node` takes remove:true */
     cJSON_AddTrueToObject(caps, "mesh_target_fields"); /* `mesh_node` takes `node`, `mesh_waypoint` takes `waypoint_id` */
+    cJSON_AddTrueToObject(caps, "backup");             /* POST /api/backup and /api/restore */
+    cJSON_AddTrueToObject(caps, "watchlist");          /* `watchlist`, `watchlist_add`, `watchlist_remove`, `watch_alert` */
+    cJSON_AddTrueToObject(caps, "ble_extended");       /* hears Bluetooth 5 extended and long-range advertising */
+    cJSON_AddTrueToObject(caps, "crash_report");       /* `crash`, `crash_erase`, GET /api/crash */
+#if CONFIG_SECURE_SIGNED_ON_UPDATE
+    cJSON_AddTrueToObject(caps, "signed_updates");     /* only firmware signed with the same key installs */
+#else
+    cJSON_AddFalseToObject(caps, "signed_updates");
+#endif
     return o;
 }
 
@@ -249,6 +261,10 @@ cJSON *edge_api_status_json(void)
     cJSON_AddStringToObject(o, "time_source", edge_time_source());
     if (edge_time_valid()) cJSON_AddNumberToObject(o, "unix_ms", (double)edge_time_to_unix_ms(up));
     cJSON_AddStringToObject(o, "mode", mode_name(cfg->mode));
+    cJSON *fw = cJSON_AddObjectToObject(o, "firmware");
+    cJSON_AddBoolToObject(fw, "on_trial", edge_health_on_trial()); /* just installed, not confirmed yet */
+    if (edge_health_failed_version()[0]) cJSON_AddStringToObject(fw, "went_back_from", edge_health_failed_version());
+    cJSON_AddBoolToObject(o, "crash_report", edge_crash_present());
 
     edge_battery_t b;
     edge_battery_get(&b);
@@ -295,6 +311,8 @@ cJSON *edge_api_status_json(void)
     cJSON_AddNumberToObject(open, "wifi_ap", ss.ap_open);
     cJSON_AddNumberToObject(open, "wifi_probe", ss.probe_open);
     cJSON_AddNumberToObject(sj, "ble_reports", ss.ble_reports);
+    cJSON_AddNumberToObject(sj, "ble_extended", ss.ble_extended); /* of those: Bluetooth 5 extended advertising */
+    cJSON_AddNumberToObject(sj, "ble_coded", ss.ble_coded);       /* ... received on the long-range PHY */
     cJSON_AddNumberToObject(sj, "wifi_frames", ss.wifi_frames);
     cJSON_AddNumberToObject(sj, "records", ss.records);
     cJSON_AddNumberToObject(sj, "queue_drops", ss.queue_drops);
@@ -1011,6 +1029,138 @@ static void sync_task(void *arg)
 
 /* ---- Dispatcher --------------------------------------------------------------------- */
 
+/* ---- Backup ---------------------------------------------------------------------- */
+
+cJSON *edge_api_backup_json(void)
+{
+    cJSON *o = cJSON_CreateObject();
+    edge_config_t *c = malloc(sizeof(*c));
+    edge_mesh_mod_t *md = malloc(sizeof(*md));
+    char *ctx = malloc(EDGE_CTX_MAX);
+    if (!o || !c || !md || !ctx) {
+        cJSON_Delete(o);
+        o = NULL;
+        goto out;
+    }
+    edge_config_get(c);
+    edge_mod_get(md);
+    cJSON *set = config_json(c);
+    cJSON_AddItemToObject(o, "settings", set);
+    cJSON *q = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(set, "mesh"), "mqtt");
+    if (q) cJSON_AddStringToObject(q, "password", md->mqtt_password);
+
+    edge_wifi_net_t nets[EDGE_MAX_WIFI_NETS];
+    int n = edge_wifi_nets_get(nets, EDGE_MAX_WIFI_NETS);
+    cJSON *w = cJSON_AddArrayToObject(o, "wifi");
+    for (int i = 0; i < n; i++) {
+        cJSON *k = cJSON_CreateObject();
+        cJSON_AddStringToObject(k, "ssid", nets[i].ssid);
+        cJSON_AddStringToObject(k, "password", nets[i].password);
+        cJSON_AddItemToArray(w, k);
+    }
+    uint8_t priv[32], pub[32];
+    char b64[48];
+    if (edge_pki_get(priv, pub) == ESP_OK) {
+        edge_b64_encode(priv, 32, b64, sizeof(b64));
+        cJSON_AddStringToObject(o, "mesh_key", b64);
+    }
+    memset(priv, 0, sizeof(priv));
+    cJSON_AddItemToObject(o, "watchlist", edge_watchlist_json(false));
+    if (edge_ctx_get(ctx, EDGE_CTX_MAX)) cJSON_AddRawToObject(o, "ctx", ctx);
+    int32_t tz;
+    if (edge_tz_get(&tz)) cJSON_AddNumberToObject(o, "tz_offset_min", tz);
+out:
+    free(c);
+    free(md);
+    free(ctx);
+    return o;
+}
+
+/* All parts of a backup in their stored form: checked completely before the first one is saved. */
+typedef struct {
+    edge_config_t cfg;
+    edge_mesh_mod_t mod;
+    edge_placement_t place;
+    edge_wifi_net_t nets[EDGE_MAX_WIFI_NETS];
+    int n_nets;
+    edge_watch_entry_t watch[EDGE_WATCHLIST_MAX];
+    int n_watch;
+    uint8_t key[32];
+} backup_parts_t;
+
+static const char *backup_check(const cJSON *all, bool mesh_identity, backup_parts_t *p)
+{
+    const cJSON *set = cJSON_GetObjectItemCaseSensitive(all, "settings");
+    const cJSON *m = cJSON_GetObjectItemCaseSensitive(set, "mesh");
+    if (!cJSON_IsObject(set) || !cJSON_IsObject(m)) return "the backup has no settings in it";
+    edge_config_get(&p->cfg);
+    edge_mod_get(&p->mod);
+    edge_config_t *c = &p->cfg;
+    uint32_t node = c->node_num;
+    char long_name[sizeof(c->long_name)], short_name[sizeof(c->short_name)];
+    memcpy(long_name, c->long_name, sizeof(long_name));
+    memcpy(short_name, c->short_name, sizeof(short_name));
+    c->mx.pos_lat_i = c->mx.pos_lon_i = c->mx.pos_alt = 0; /* left out of the backup when not set */
+    const char *e = apply_config_json(set, c);
+    if (!e) e = apply_mod_json(m, &p->mod);
+    if (!e) e = apply_placement_json(cJSON_GetObjectItemCaseSensitive(set, "placement"), &p->place);
+    if (e) return e;
+    if (mesh_identity) {
+        const char *k = jstr(all, "mesh_key");
+        uint8_t raw[40];
+        if (!parse_node(cJSON_GetObjectItemCaseSensitive(m, "node_id"), &node) || node < 0x10 || node == MT_BROADCAST || !k ||
+            edge_b64_decode(k, raw, sizeof(raw)) != 32) {
+            return "the backup has no mesh identity in it";
+        }
+        memcpy(p->key, raw, 32);
+        memset(raw, 0, sizeof(raw));
+        c->node_num = node;
+    } else {
+        memcpy(c->long_name, long_name, sizeof(long_name));
+        memcpy(c->short_name, short_name, sizeof(short_name));
+    }
+    const cJSON *it;
+    cJSON_ArrayForEach(it, cJSON_GetObjectItemCaseSensitive(all, "wifi")) {
+        const char *ssid = jstr(it, "ssid"), *pw = jstr(it, "password");
+        if (p->n_nets >= EDGE_MAX_WIFI_NETS) break;
+        if (!ssid || !ssid[0] || strlen(ssid) > 32 || (pw && strlen(pw) > 64)) return "a Wi-Fi network in the backup is not valid";
+        edge_strlcpy(p->nets[p->n_nets].ssid, ssid, sizeof(p->nets[0].ssid));
+        edge_strlcpy(p->nets[p->n_nets++].password, pw ? pw : "", sizeof(p->nets[0].password));
+    }
+    cJSON_ArrayForEach(it, cJSON_GetObjectItemCaseSensitive(all, "watchlist")) {
+        if (p->n_watch >= EDGE_WATCHLIST_MAX) break;
+        if ((e = edge_watch_parse(&p->watch[p->n_watch++], jstr(it, "kind"), jstr(it, "value"), jstr(it, "label")))) return e;
+    }
+    return NULL;
+}
+
+const char *edge_api_backup_apply(const cJSON *all, bool mesh_identity)
+{
+    backup_parts_t *p = calloc(1, sizeof(*p));
+    if (!p) return "out of memory";
+    p->place.version = EDGE_PLACE_VERSION;
+    const char *e = backup_check(all, mesh_identity, p);
+    if (!e) {
+        const cJSON *ctx = cJSON_GetObjectItemCaseSensitive(all, "ctx");
+        char *s = cJSON_IsObject(ctx) ? cJSON_PrintUnformatted(ctx) : NULL;
+        double tz;
+        bool ok = edge_mod_set(&p->mod) == ESP_OK;
+        ok &= edge_placement_set(&p->place) == ESP_OK;
+        ok &= edge_wifi_nets_set(p->nets, p->n_nets) == ESP_OK;
+        ok &= edge_watchlist_replace(p->watch, p->n_watch) == ESP_OK;
+        ok &= !mesh_identity || edge_pki_set(p->key) == ESP_OK;
+        ok &= !s || edge_ctx_set(s) == ESP_OK;
+        ok &= !jnum(all, "tz_offset_min", &tz) || edge_tz_set((int32_t)tz) == ESP_OK;
+        ok &= edge_config_set(&p->cfg) == ESP_OK;
+        free(s);
+        if (!ok) e = "only part of the backup could be saved: try again";
+        edge_record_event(EDGE_EVT_CONFIG, "restored from a backup");
+    }
+    memset(p, 0, sizeof(*p));
+    free(p);
+    return e;
+}
+
 static __attribute__((noinline)) cJSON *cmd_set_config(const cJSON *cfgj)
 {
     edge_config_t *old = malloc(2 * sizeof(*old));
@@ -1137,6 +1287,13 @@ cJSON *edge_api_handle(const cJSON *req, edge_sink_t origin, int target)
             }
             free(ts);
         }
+    } else if (strcmp(cmd, "crash") == 0) {
+        r = ok_resp();
+        cJSON *c = edge_crash_json();
+        cJSON_AddItemToObject(r, "crash", c ? c : cJSON_CreateNull());
+    } else if (strcmp(cmd, "crash_erase") == 0) {
+        if (edge_crash_erase() != ESP_OK) return err_resp("could not delete the crash report");
+        r = ok_resp();
     } else if (strcmp(cmd, "ble_link") == 0) {
         if (origin != EDGE_SINK_BLE) return err_resp("Bluetooth only: the setting is for the phone on this link");
         int set = jbool(req, "full_size", &b) ? (b ? 1 : 0) : -1;
@@ -1280,6 +1437,19 @@ cJSON *edge_api_handle(const cJSON *req, edge_sink_t origin, int target)
         sense_watch_kind_t k = kind && strcmp(kind, "wifi") == 0 ? SENSE_WATCH_WIFI : SENSE_WATCH_BLE;
         sense_watch(k, mac, jnum(req, "seconds", &n) ? (uint16_t)n : 60);
         r = ok_resp();
+    } else if (strcmp(cmd, "watchlist") == 0 || strcmp(cmd, "watchlist_add") == 0 || strcmp(cmd, "watchlist_remove") == 0) {
+        if (cmd[9] == '_' && cmd[10] == 'a') {
+            edge_watch_entry_t e;
+            const char *why = edge_watch_parse(&e, jstr(req, "kind"), jstr(req, "value"), jstr(req, "label"));
+            if (why) return err_resp(why);
+            esp_err_t err = edge_watchlist_add(&e);
+            if (err != ESP_OK) return err_resp(err == ESP_ERR_NO_MEM ? "the watchlist is full (16 entries)" : "could not save the watchlist");
+        } else if (cmd[9] == '_') {
+            if (!jnum(req, "entry", &n) || edge_watchlist_remove((int)n) != ESP_OK) return err_resp("no such entry");
+        }
+        r = ok_resp();
+        cJSON_AddItemToObject(r, "watchlist", edge_watchlist_json(true));
+        cJSON_AddNumberToObject(r, "max", EDGE_WATCHLIST_MAX);
     } else if (strcmp(cmd, "unwatch") == 0) {
         sense_unwatch();
         r = ok_resp();

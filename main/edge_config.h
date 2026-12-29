@@ -171,6 +171,8 @@ esp_err_t edge_identity_new_pin(void);
 int edge_wifi_nets_get(edge_wifi_net_t *out, int max);
 esp_err_t edge_wifi_net_add(const char *ssid, const char *password);
 esp_err_t edge_wifi_net_remove(const char *ssid);
+/** Replaces the whole list. */
+esp_err_t edge_wifi_nets_set(const edge_wifi_net_t *nets, int n);
 
 uint32_t edge_seq_floor_get(void);
 /** Records with seq at or below this were confirmed by the phone and deleted (0 = none). */
@@ -221,6 +223,8 @@ esp_err_t edge_placement_set(const edge_placement_t *in);
 /** Mesh public/private key pair (Curve25519), created on first use. */
 esp_err_t edge_pki_get(uint8_t priv[32], uint8_t pub[32]);
 esp_err_t edge_pki_regenerate(void);
+/** Takes over a key pair from a backup. */
+esp_err_t edge_pki_set(const uint8_t priv[32]);
 
 /** Erases all NVS (settings, networks, Bluetooth bonds, identity). Caller reboots. */
 esp_err_t edge_config_factory_reset(void);
