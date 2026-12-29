@@ -1,5 +1,7 @@
 #include "edge_config.h"
 
+#include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "bootloader_random.h"
@@ -227,6 +229,31 @@ static esp_err_t load_blob(const char *key, void *data, size_t len)
     return err;
 }
 
+/* Settings saved by another firmware version: fields are only ever added at the end of these structs, so a shorter blob
+ * is an older one (the caller's defaults stay for what is missing) and a longer one is newer (the rest is ignored).
+ * Older firmware than 0.4 drops a blob whose size it does not know, so prefer a new key for a new feature. */
+static esp_err_t load_any_size(const char *key, void *data, size_t len, size_t min_len)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NS, NVS_READONLY, &h);
+    if (err != ESP_OK) return err;
+    size_t got = 0;
+    err = nvs_get_blob(h, key, NULL, &got);
+    if (err == ESP_OK && got < min_len) err = ESP_ERR_INVALID_SIZE;
+    uint8_t *tmp = err == ESP_OK ? malloc(got) : NULL;
+    if (err == ESP_OK) err = tmp ? nvs_get_blob(h, key, tmp, &got) : ESP_ERR_NO_MEM;
+    if (err == ESP_OK) memcpy(data, tmp, got < len ? got : len);
+    free(tmp);
+    nvs_close(h);
+    return err;
+}
+
+static uint16_t saved_version(const char *key)
+{
+    uint16_t v = 0;
+    return load_any_size(key, &v, sizeof(v), sizeof(v)) == ESP_OK ? v : 0;
+}
+
 static esp_err_t load_u32(const char *key, uint32_t *v)
 {
     nvs_handle_t h;
@@ -276,7 +303,7 @@ esp_err_t edge_config_init(void)
     }
     ESP_ERROR_CHECK(err);
 
-    if (load_blob("id", &s_id, sizeof(s_id)) != ESP_OK) {
+    if (load_any_size("id", &s_id, sizeof(s_id), offsetof(edge_identity_t, boot_count)) != ESP_OK) {
         ESP_LOGI(TAG, "first boot: creating device identity");
         create_identity(&s_id);
         s_id.boot_count = 0;
@@ -288,7 +315,9 @@ esp_err_t edge_config_init(void)
     save_blob("id", &s_id, sizeof(s_id));
 
     cfg_v1_t old;
-    if (load_blob("cfg", &s_cfg, sizeof(s_cfg)) == ESP_OK && s_cfg.version == EDGE_CONFIG_VERSION) {
+    edge_config_defaults(&s_cfg); /* for settings that did not exist when the saved ones were written */
+    if (saved_version("cfg") == EDGE_CONFIG_VERSION &&
+        load_any_size("cfg", &s_cfg, sizeof(s_cfg), offsetof(edge_config_t, mx)) == ESP_OK) {
         /* current */
     } else if (load_blob("cfg", &old, sizeof(old)) == ESP_OK && old.version == 1) {
         ESP_LOGI(TAG, "migrating settings from version 1");
@@ -306,18 +335,19 @@ esp_err_t edge_config_init(void)
     }
     clamp(&s_cfg);
     edge_mod_defaults(&s_mod);
-    esp_err_t me = load_blob("meshmod", &s_mod, sizeof(s_mod));
-    if (me == ESP_ERR_INVALID_SIZE && s_mod.version == 1) {
+    uint16_t mv = saved_version("meshmod");
+    esp_err_t me = mv == 1 || mv == EDGE_MOD_VERSION ? load_any_size("meshmod", &s_mod, sizeof(s_mod), 64) : ESP_FAIL;
+    if (me == ESP_OK && mv == 1) {
         /* version 1 was shorter: fields added since keep their defaults */
         s_mod.tak_team = s_mod.tak_role = 0;
         s_mod.version = EDGE_MOD_VERSION;
         save_blob("meshmod", &s_mod, sizeof(s_mod));
-    } else if (me != ESP_OK || s_mod.version != EDGE_MOD_VERSION) {
+    } else if (me != ESP_OK) {
         edge_mod_defaults(&s_mod);
         save_blob("meshmod", &s_mod, sizeof(s_mod));
     }
     mod_clamp(&s_mod);
-    if (load_blob("place", &s_place, sizeof(s_place)) != ESP_OK || s_place.version != EDGE_PLACE_VERSION) {
+    if (load_any_size("place", &s_place, sizeof(s_place), offsetof(edge_placement_t, set_unix_ms)) != ESP_OK || s_place.version != EDGE_PLACE_VERSION) {
         memset(&s_place, 0, sizeof(s_place));
         s_place.version = EDGE_PLACE_VERSION;
         s_place.mode = EDGE_PLACE_TRAVEL;
@@ -404,6 +434,18 @@ int edge_wifi_nets_get(edge_wifi_net_t *out, int max)
     int n = b.count < max ? b.count : max;
     memcpy(out, b.nets, n * sizeof(edge_wifi_net_t));
     return n;
+}
+
+esp_err_t edge_wifi_nets_set(const edge_wifi_net_t *nets, int n)
+{
+    nets_blob_t b;
+    memset(&b, 0, sizeof(b));
+    b.count = (uint8_t)(n < 0 ? 0 : n > EDGE_MAX_WIFI_NETS ? EDGE_MAX_WIFI_NETS : n);
+    memcpy(b.nets, nets, b.count * sizeof(b.nets[0]));
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    esp_err_t err = save_blob("nets", &b, sizeof(b));
+    xSemaphoreGive(s_lock);
+    return err;
 }
 
 esp_err_t edge_wifi_net_add(const char *ssid, const char *password)
@@ -513,8 +555,17 @@ esp_err_t edge_pki_get(uint8_t priv[32], uint8_t pub[32])
 
 esp_err_t edge_pki_regenerate(void)
 {
+    uint8_t priv[32];
+    esp_fill_random(priv, 32);
+    esp_err_t err = edge_pki_set(priv);
+    memset(priv, 0, sizeof(priv));
+    return err;
+}
+
+esp_err_t edge_pki_set(const uint8_t priv[32])
+{
     uint8_t kp[64];
-    esp_fill_random(kp, 32);
+    memcpy(kp, priv, 32);
     mesh_x25519_clamp(kp);
     mesh_x25519_public(kp + 32, kp);
     esp_err_t err = save_blob("pki", kp, sizeof(kp));

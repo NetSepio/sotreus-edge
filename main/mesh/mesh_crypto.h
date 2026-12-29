@@ -20,6 +20,17 @@ void mesh_x25519_clamp(uint8_t priv[32]);
 
 void mesh_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 
+/** The same in pieces. A copy of the state continues from where it was taken. */
+typedef struct {
+    uint32_t h[8];
+    uint64_t len;
+    uint8_t part[64];
+} mesh_sha256_t;
+
+void mesh_sha256_init(mesh_sha256_t *ctx);
+void mesh_sha256_update(mesh_sha256_t *ctx, const uint8_t *data, size_t len);
+void mesh_sha256_final(mesh_sha256_t *ctx, uint8_t out[32]);
+
 typedef struct {
     uint32_t rk[60];
     int rounds;

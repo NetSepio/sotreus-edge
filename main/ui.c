@@ -17,6 +17,8 @@
 #include "edge_config.h"
 #include "edge_log.h"
 #include "edge_time.h"
+#include "edge_util.h"
+#include "edge_watchlist.h"
 #include "edge_wifi.h"
 #include "mesh.h"
 #include "sense.h"
@@ -256,6 +258,20 @@ static void draw_pair_hold(void)
     line(6, "the phone.");
 }
 
+static void draw_alert(const edge_watch_alert_t *a, int64_t t)
+{
+    header("WATCH");
+    /* Big when it fits (10 characters), on one normal line otherwise. */
+    if (strlen(a->label) <= 10) ssd1306_text(0, 2, a->label, 2);
+    else line(2, "%s", a->label);
+    char mac[18];
+    edge_mac_str(a->addr, mac);
+    line(4, "%s %d dBm", a->what, a->rssi);
+    line(5, "%s", mac);
+    if (a->more) line(6, "and %d more", a->more);
+    line(7, "%ds ago, PRG hides", (int)((t - a->at_ms) / 1000));
+}
+
 static void draw_reset(int64_t held_ms)
 {
     header("RESET");
@@ -295,6 +311,7 @@ static void ui_task(void *arg)
     bool reset_fired = false;
     bool pair_fired = false;
     int64_t last_redraw = 0, last_batt = edge_uptime_ms();
+    int64_t alert_shown = 0; /* at_ms of the alert on the screen */
     s_last_activity = edge_uptime_ms();
 
     for (;;) {
@@ -302,6 +319,9 @@ static void ui_task(void *arg)
         int64_t t = edge_uptime_ms();
         edge_config_t cfg;
         edge_config_get(&cfg);
+
+        edge_watch_alert_t alert;
+        bool alerting = edge_watch_alert(&alert, t);
 
         /* Button */
         bool down = gpio_get_level(PIN_BUTTON) == 0;
@@ -317,6 +337,10 @@ static void ui_task(void *arg)
                 /* already handled */
             } else if (pair_fired) {
                 s_screen = SCREEN_STATUS; /* shows "Pairing open" and the time left */
+                wake();
+            } else if (alerting && held < 1000) {
+                edge_watch_alert_dismiss();
+                alerting = false;
                 wake();
             } else if (held < 1000) {
                 bool canned = s_display_on && s_screen == SCREEN_MESH && mesh_running() && mesh_canned_count() > 0;
@@ -376,7 +400,9 @@ static void ui_task(void *arg)
             edge_ble_get_info(&b);
         }
         bool notify_on;
-        if (mesh_led(t, &notify_on)) {
+        if (alerting) {
+            gpio_set_level(PIN_LED, (t / 100) % 2 == 0 ? 1 : 0); /* fast: something on the watchlist arrived */
+        } else if (mesh_led(t, &notify_on)) {
             gpio_set_level(PIN_LED, notify_on ? 1 : 0); /* external notification: a mesh message arrived */
         } else {
             gpio_set_level(PIN_LED, b.pairing_open && ((t / 500) % 2 == 0) ? 1 : 0);
@@ -384,13 +410,18 @@ static void ui_task(void *arg)
 
         if (!have_display) continue;
         if (b.passkey_active || (pressed && held >= RESET_WARN_MS)) wake();
+        if (alerting && alert.at_ms != alert_shown) {
+            alert_shown = alert.at_ms;
+            wake();
+            last_redraw = 0;
+        }
         if (s_restart_wake) {
             s_restart_wake = false;
             wake();
             last_redraw = 0;
         }
         if (s_display_on && cfg.display_timeout_s && !b.passkey_active &&
-            t - s_last_activity > (int64_t)cfg.display_timeout_s * 1000) {
+            !alerting && t - s_last_activity > (int64_t)cfg.display_timeout_s * 1000) {
             ssd1306_power(false);
             s_display_on = false;
         }
@@ -406,6 +437,8 @@ static void ui_task(void *arg)
             draw_restart();
         } else if (b.passkey_active) {
             draw_passkey(b.passkey);
+        } else if (alerting) {
+            draw_alert(&alert, t);
         } else {
             switch (s_screen) {
             case SCREEN_LINK: draw_link(); break;

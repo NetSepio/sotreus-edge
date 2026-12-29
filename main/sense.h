@@ -11,13 +11,20 @@
 
 #include "esp_err.h"
 
+#include "edge_records.h"
+
 typedef struct {
     uint8_t addr[6];     /* display order */
     uint8_t addr_type;   /* 0 public, 1 random */
     uint8_t evt_type;    /* 0..3 advertising PDU, 4 scan response */
     int8_t rssi;
-    uint8_t len;
-    uint8_t data[31];
+    bool extended;       /* Bluetooth 5 extended advertising: the fields below hold */
+    uint8_t phy;         /* low 4 bits primary, high 4 bits secondary */
+    uint8_t sid;
+    int8_t tx_power;
+    bool cut;            /* there was more data than fits */
+    uint8_t len;         /* at most 31 unless extended */
+    uint8_t data[EDGE_BLE_EXT_MAX];
 } sense_ble_report_t;
 
 typedef struct {
@@ -47,6 +54,7 @@ typedef struct {
     int ap_open;
     int probe_open;
     uint32_t ble_reports;
+    uint32_t ble_extended, ble_coded; /* of those: Bluetooth 5 extended, and long range (coded PHY) */
     uint32_t wifi_frames;
     uint32_t records;
     uint32_t queue_drops;

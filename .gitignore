@@ -1,4 +1,7 @@
 build/
+build-release/
+# Signing keys never belong in the repository.
+*.pem
 managed_components/
 dependencies.lock
 sdkconfig

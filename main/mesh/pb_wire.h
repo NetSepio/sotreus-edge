@@ -174,6 +174,7 @@ static inline int pr_next(pr_t *r, pf_t *f)
     if (!pr_varint(r, &tag)) return -1;
     f->field = (uint32_t)(tag >> 3);
     f->wt = tag & 7;
+    f->v = 0; /* a number sent as text reads as 0, not as whatever was here before */
     f->data = NULL;
     f->len = 0;
     if (f->field == 0) return -1;

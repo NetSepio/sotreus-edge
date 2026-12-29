@@ -200,26 +200,58 @@ static void sha256_block(uint32_t h[8], const uint8_t *p)
     h[7] += k;
 }
 
-void mesh_sha256(const uint8_t *data, size_t len, uint8_t out[32])
+void mesh_sha256_init(mesh_sha256_t *ctx)
 {
-    uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-    size_t i = 0;
-    for (; i + 64 <= len; i += 64) sha256_block(h, data + i);
+    static const uint32_t H0[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    memcpy(ctx->h, H0, sizeof(H0));
+    ctx->len = 0;
+}
+
+void mesh_sha256_update(mesh_sha256_t *ctx, const uint8_t *data, size_t len)
+{
+    size_t have = ctx->len % 64;
+    ctx->len += len;
+    while (len) {
+        if (!have && len >= 64) { /* whole blocks straight from the input */
+            sha256_block(ctx->h, data);
+            data += 64;
+            len -= 64;
+            continue;
+        }
+        size_t n = 64 - have < len ? 64 - have : len;
+        memcpy(ctx->part + have, data, n);
+        data += n;
+        len -= n;
+        have = (have + n) % 64;
+        if (!have) sha256_block(ctx->h, ctx->part);
+    }
+}
+
+void mesh_sha256_final(mesh_sha256_t *ctx, uint8_t out[32])
+{
+    size_t rem = ctx->len % 64;
     uint8_t tail[128] = {0};
-    size_t rem = len - i;
-    memcpy(tail, data + i, rem);
+    memcpy(tail, ctx->part, rem);
     tail[rem] = 0x80;
     size_t tl = rem + 1 + 8 <= 64 ? 64 : 128;
-    uint64_t bits = (uint64_t)len * 8;
+    uint64_t bits = ctx->len * 8;
     for (int k = 0; k < 8; k++) tail[tl - 1 - k] = (uint8_t)(bits >> (8 * k));
-    sha256_block(h, tail);
-    if (tl == 128) sha256_block(h, tail + 64);
+    sha256_block(ctx->h, tail);
+    if (tl == 128) sha256_block(ctx->h, tail + 64);
     for (int k = 0; k < 8; k++) {
-        out[4 * k] = (uint8_t)(h[k] >> 24);
-        out[4 * k + 1] = (uint8_t)(h[k] >> 16);
-        out[4 * k + 2] = (uint8_t)(h[k] >> 8);
-        out[4 * k + 3] = (uint8_t)h[k];
+        out[4 * k] = (uint8_t)(ctx->h[k] >> 24);
+        out[4 * k + 1] = (uint8_t)(ctx->h[k] >> 16);
+        out[4 * k + 2] = (uint8_t)(ctx->h[k] >> 8);
+        out[4 * k + 3] = (uint8_t)ctx->h[k];
     }
+}
+
+void mesh_sha256(const uint8_t *data, size_t len, uint8_t out[32])
+{
+    mesh_sha256_t ctx;
+    mesh_sha256_init(&ctx);
+    mesh_sha256_update(&ctx, data, len);
+    mesh_sha256_final(&ctx, out);
 }
 
 /* ==== AES (encrypt direction only; CCM needs nothing else) ======================== */

@@ -42,6 +42,7 @@ void mesh_start(void);
 void mesh_stop(void);
 void mesh_reload(void);
 bool mesh_running(void);
+bool mesh_radio_present(void);
 
 /** to = MT_BROADCAST for the channel. reply_id/emoji: a reply or a reaction (emoji != 0). */
 esp_err_t mesh_send_text(uint32_t to, uint8_t channel, const char *text, bool want_ack, uint32_t reply_id,

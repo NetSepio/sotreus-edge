@@ -200,3 +200,14 @@ void edge_sanitize_text(char *dst, size_t dst_size, const uint8_t *src, size_t n
     }
     dst[o] = '\0';
 }
+
+size_t edge_ad_fit(const uint8_t *ad, size_t n, size_t max)
+{
+    size_t at = 0;
+    while (at < n && ad[at] != 0) {
+        size_t next = at + 1 + ad[at];
+        if (next > n || next > max) break;
+        at = next;
+    }
+    return at;
+}

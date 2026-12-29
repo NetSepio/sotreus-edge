@@ -1,5 +1,6 @@
 #include "sense.h"
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -16,6 +17,8 @@
 #include "edge_records.h"
 #include "edge_time.h"
 #include "edge_util.h"
+#include "edge_watchdog.h"
+#include "edge_watchlist.h"
 #include "edge_wifi.h"
 
 static const char *TAG = "sense";
@@ -89,6 +92,17 @@ typedef struct {
     uint8_t rid[120];
 } rid_ent_t;
 
+/* Data of Bluetooth 5 extended advertisers, for the few that use it. `slot` is their entry in s_ble. */
+#define MAX_EXT 16
+typedef struct {
+    bool used;
+    uint8_t slot;
+    uint8_t phy, sid;
+    int8_t tx_power;
+    uint8_t len;
+    uint8_t data[EDGE_BLE_EXT_MAX];
+} ext_ent_t;
+
 static QueueHandle_t s_q;
 static SemaphoreHandle_t s_lock;
 static TaskHandle_t s_task;
@@ -97,6 +111,7 @@ static ble_ent_t *s_ble;
 static ap_ent_t *s_ap;
 static probe_ent_t *s_probe;
 static rid_ent_t *s_rid;                                     /* MAX_RID entries */
+static ext_ent_t *s_ext;                                     /* MAX_EXT entries */
 static edge_ssid_t (*s_plain)[EDGE_PROBE_MAX_SSIDS];          /* MAX_PROBE rows, only when names are kept */
 static edge_config_t s_cfg;
 static sense_stats_t s_st;
@@ -180,10 +195,70 @@ static void build_ble(ble_ent_t *e)
     e->b.count = e->w.count;
 }
 
-static void flush_ble(ble_ent_t *e, uint8_t flags)
+static ext_ent_t *ext_find(const ble_ent_t *e)
+{
+    for (int i = 0; s_ext && i < MAX_EXT; i++) {
+        if (s_ext[i].used && s_ext[i].slot == e - s_ble) return &s_ext[i];
+    }
+    return NULL;
+}
+
+static void ext_free(const ble_ent_t *e)
+{
+    ext_ent_t *x = ext_find(e);
+    if (x) x->used = false;
+}
+
+/* The record body as it would be written now. Returns its length. */
+static size_t build_ble_body(ble_ent_t *e, edge_body_ble_ext_t *out)
 {
     build_ble(e);
-    write_record(EDGE_REC_BLE, &e->w, &e->b, sizeof(e->b), flags);
+    memset(out, 0, sizeof(*out));
+    out->b = e->b;
+    if (!(e->b.flags & EDGE_BLEF_EXTENDED)) return sizeof(e->b);
+    out->sid = 255;
+    out->tx_power = 127;
+    ext_ent_t *x = ext_find(e);
+    if (x) {
+        out->phy = x->phy;
+        out->sid = x->sid;
+        out->tx_power = x->tx_power;
+        out->ext_len = x->len;
+        memcpy(out->ext, x->data, x->len);
+    }
+    return offsetof(edge_body_ble_ext_t, ext) + out->ext_len;
+}
+
+static void flush_ble(ble_ent_t *e, uint8_t flags)
+{
+    edge_body_ble_ext_t b;
+    size_t n = build_ble_body(e, &b);
+    if (!(flags & EDGE_RECF_CONTINUES)) ext_free(e); /* sighting closed */
+    write_record(EDGE_REC_BLE, &e->w, &b, n, flags);
+}
+
+static void on_ble_ext(ble_ent_t *e, const sense_ble_report_t *r)
+{
+    e->b.flags |= EDGE_BLEF_EXTENDED;
+    if (!r->len) return; /* a scannable set sends its data in the scan response */
+    ext_ent_t *x = ext_find(e);
+    for (int i = 0; !x && i < MAX_EXT; i++) {
+        if (!s_ext[i].used) x = &s_ext[i];
+    }
+    if (r->cut) e->b.flags |= EDGE_BLEF_EXT_CUT;
+    else e->b.flags &= (uint8_t)~EDGE_BLEF_EXT_CUT;
+    /* the part that fits the classic fields, for apps that do not know extended advertising */
+    e->b.adv_len = (uint8_t)edge_ad_fit(r->data, r->len, sizeof(e->b.adv));
+    memset(e->b.adv, 0, sizeof(e->b.adv));
+    memcpy(e->b.adv, r->data, e->b.adv_len);
+    if (!x) return; /* more extended advertisers than slots: that part is all we keep */
+    x->used = true;
+    x->slot = (uint8_t)(e - s_ble);
+    x->phy = r->phy;
+    x->sid = r->sid;
+    x->tx_power = r->tx_power;
+    x->len = r->len > sizeof(x->data) ? sizeof(x->data) : r->len;
+    memcpy(x->data, r->data, x->len);
 }
 
 static rid_ent_t *rid_find(const uint8_t bssid[6])
@@ -337,8 +412,18 @@ static void maybe_watch(uint8_t kind, const uint8_t addr[6], int8_t rssi, uint8_
 static void on_ble(const sense_ble_report_t *r, int64_t t)
 {
     s_st.ble_reports++;
+    if (r->extended) {
+        s_st.ble_extended++;
+        if ((r->phy & 0x0f) == 3) s_st.ble_coded++;
+    }
     if (r->rssi < s_cfg.rssi_floor) return;
     maybe_watch(SENSE_WATCH_BLE, r->addr, r->rssi, 0);
+    edge_watch_heard_t heard = {.addr = r->addr};
+    if (edge_watchlist_reads_data()) {
+        edge_ad_name(r->data, r->len, &heard.name, &heard.name_len);
+        heard.drone = edge_ad_remote_id(r->data, r->len);
+    }
+    edge_watchlist_check("BLE", &heard, r->rssi, t);
     ble_ent_t *e = NULL;
     for (int i = 0; i < MAX_BLE; i++) {
         if (s_ble[i].w.used && s_ble[i].b.addr_type == r->addr_type && memcmp(s_ble[i].b.addr, r->addr, 6) == 0) {
@@ -349,6 +434,7 @@ static void on_ble(const sense_ble_report_t *r, int64_t t)
     bool is_new = false;
     if (!e) {
         e = &s_ble[FIND_SLOT(s_ble, MAX_BLE, flush_ble, 0)];
+        ext_free(e);
         memset(e, 0, sizeof(*e));
         win_open(&e->w, t, r->rssi);
         memcpy(e->b.addr, r->addr, 6);
@@ -358,14 +444,18 @@ static void on_ble(const sense_ble_report_t *r, int64_t t)
         win_hit(&e->w, t, r->rssi);
     }
     uint8_t n = r->len > 31 ? 31 : r->len;
-    if (r->evt_type == 4) {
+    if (r->extended) {
+        on_ble_ext(e, r);
+    } else if (r->evt_type == 4) {
         e->b.rsp_len = n;
         memcpy(e->b.rsp, r->data, n);
         e->b.flags |= EDGE_BLEF_SCAN_RSP;
     } else {
-        e->b.evt_type = r->evt_type;
         e->b.adv_len = n;
         memcpy(e->b.adv, r->data, n);
+    }
+    if (r->evt_type != 4) {
+        e->b.evt_type = r->evt_type;
         if (r->evt_type == 0 || r->evt_type == 1) {
             e->b.flags |= EDGE_BLEF_CONNECTABLE;
         } else {
@@ -373,8 +463,9 @@ static void on_ble(const sense_ble_report_t *r, int64_t t)
         }
     }
     if (is_new && edge_events_has_listeners()) {
-        build_ble(e);
-        publish_seen("ble", r->addr, r->rssi, NULL, &e->b, sizeof(e->b));
+        edge_body_ble_ext_t b;
+        size_t bn = build_ble_body(e, &b);
+        publish_seen("ble", r->addr, r->rssi, NULL, &b, bn);
     }
 }
 
@@ -383,6 +474,9 @@ static void on_ap(const sense_ap_report_t *r, int64_t t)
     s_st.wifi_frames++;
     if (r->rssi < s_cfg.rssi_floor) return;
     maybe_watch(SENSE_WATCH_WIFI, r->bssid, r->rssi, r->channel);
+    edge_watch_heard_t heard = {.addr = r->bssid, .name = r->ssid_len ? r->ssid : NULL, .name_len = r->ssid_len,
+                                .drone = r->rid_len > 0};
+    edge_watchlist_check("Wi-Fi", &heard, r->rssi, t);
     ap_ent_t *e = NULL;
     for (int i = 0; i < MAX_AP; i++) {
         if (s_ap[i].w.used && memcmp(s_ap[i].b.bssid, r->bssid, 6) == 0) {
@@ -444,6 +538,8 @@ static void on_probe(const sense_probe_report_t *r, int64_t t)
     s_st.wifi_frames++;
     if (r->rssi < s_cfg.rssi_floor) return;
     maybe_watch(SENSE_WATCH_WIFI, r->mac, r->rssi, r->channel);
+    edge_watch_heard_t heard = {.addr = r->mac}; /* the names it asks for stay private: they are only kept hashed */
+    edge_watchlist_check("Probe", &heard, r->rssi, t);
     probe_ent_t *e = NULL;
     for (int i = 0; i < MAX_PROBE; i++) {
         if (s_probe[i].w.used && memcmp(s_probe[i].b.mac, r->mac, 6) == 0) {
@@ -575,8 +671,10 @@ static void free_tables(void)
     free(s_ap);
     free(s_probe);
     free(s_rid);
+    free(s_ext);
     free(s_plain);
     s_rid = NULL;
+    s_ext = NULL;
     s_plain = NULL;
     s_ble = NULL;
     s_ap = NULL;
@@ -591,8 +689,9 @@ static void do_start(void)
     s_ap = calloc(MAX_AP, sizeof(ap_ent_t));
     s_probe = calloc(MAX_PROBE, sizeof(probe_ent_t));
     s_rid = calloc(MAX_RID, sizeof(rid_ent_t));
+    s_ext = calloc(MAX_EXT, sizeof(ext_ent_t));
     if (s_cfg.probe_ssid_plain) s_plain = calloc(MAX_PROBE, sizeof(s_plain[0]));
-    if (!s_ble || !s_ap || !s_probe || !s_rid) {
+    if (!s_ble || !s_ap || !s_probe || !s_rid || !s_ext) {
         ESP_LOGE(TAG, "not enough memory for sighting tables");
         free_tables();
         return;
@@ -622,6 +721,7 @@ static void sense_task(void *arg)
     item_t *it = malloc(sizeof(item_t));
     int64_t last_maint = 0;
     for (;;) {
+        edge_watchdog_feed(EDGE_WATCH_SENSE);
         uint8_t cmd;
         while (xQueueReceive(s_cmd, &cmd, 0) == pdTRUE) {
             if (cmd == CMD_START) do_start();

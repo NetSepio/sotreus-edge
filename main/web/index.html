@@ -182,6 +182,19 @@ body:not([data-ctx=on]):not([data-ctx=off]) .ctx-avail-only{display:none!importa
   </div>
   <div class="caveat"><span class="label">Sensed by this Edge</span>
     <p>Records stay on the Edge until a paired phone syncs them. Signal strength shows how loud a device was here, not how far away it is or in which direction.</p></div>
+  <div class="card aware-only">
+    <div class="label">Watchlist</div>
+    <p class="note" style="margin-top:6px">When something on this list arrives, the Edge lights its screen, blinks its LED and records it, also without a phone. It counts as a new arrival after 5 quiet minutes.</p>
+    <ul class="list" id="watchRows"></ul>
+    <div class="grid" style="margin-top:10px">
+      <div><label class="f" for="watchKind">Watch for</label>
+        <select id="watchKind"><option value="address">One device, by address</option><option value="name">A name that contains</option><option value="prefix">A maker, by address start</option><option value="drone">Any drone (Remote ID)</option></select></div>
+      <div id="watchValueBox"><label class="f" for="watchValue">Address</label><input id="watchValue" maxlength="32" placeholder="aa:bb:cc:dd:ee:ff" autocomplete="off"></div>
+      <div><label class="f" for="watchLabel">Your name for it</label><input id="watchLabel" maxlength="20" placeholder="Shown on the screen" autocomplete="off"></div>
+    </div>
+    <div class="actions"><button class="btn small" id="watchAdd">Add to watchlist</button></div>
+    <p class="cap">Phones, earbuds and many trackers change their address every few minutes, so watching their address stops working. Watch their name instead when they send one.</p>
+  </div>
   <div class="card"><div class="label">Latest</div><ul class="list" id="obsList"><li class="cap">Waiting for new records. A sighting is written when a device goes quiet, or every few minutes while it is still heard.</li></ul></div>
 </section>
 
@@ -523,12 +536,35 @@ body:not([data-ctx=on]):not([data-ctx=off]) .ctx-avail-only{display:none!importa
     </div>
   </div>
   <div class="card">
+    <div class="label">Backup and restore</div>
+    <p class="note" style="margin-top:6px">Saves all settings in one encrypted file: channels and keys, known Wi-Fi networks with their passwords, placement, modules, the watchlist, Context options and the mesh identity. Records, paired phones and the setup PIN are not in it.</p>
+    <label class="f" for="bkPass">Passphrase, at least 10 characters</label>
+    <input id="bkPass" type="password" maxlength="128" autocomplete="off">
+    <p class="cap">There is no way to open a backup without its passphrase.</p>
+    <div class="actions"><button class="btn small" id="bkSave">Save a backup</button></div>
+    <label class="f" for="bkFile">Restore from a file</label>
+    <input type="file" id="bkFile" accept=".json">
+    <label class="sw"><span class="grow"><span class="t">Take over the mesh identity</span><div class="cap">The node number, names and keys from the backup, so others see the same node. Leave this off when the Edge the backup came from stays in use: two devices with one identity break each other's messages.</div></span><input type="checkbox" id="bkId"><span class="knob"></span></label>
+    <div class="actions"><button class="btn small" id="bkRestore">Restore and restart</button></div>
+  </div>
+  <div class="card hidden" id="crashCard">
+    <div class="label">Crash report</div>
+    <p class="note" style="margin-top:6px">The Edge restarted because of an error and kept a report that shows a developer where it happened.</p>
+    <div id="crashKv"></div>
+    <div class="actions">
+      <button class="btn small" id="crashGet">Download report</button>
+      <button class="btn small danger" id="crashDel">Delete report</button>
+    </div>
+    <p class="cap">The report is a copy of part of the Edge's memory. It can contain message text, network names and keys: send it only to someone you trust.</p>
+  </div>
+  <div class="card">
     <div class="label">Firmware update</div>
     <input type="file" id="fwFile" accept=".bin" style="margin-top:6px">
     <label class="f" for="fwSha">Expected SHA-256 (optional)</label>
     <input id="fwSha" class="mono" maxlength="64">
     <div class="actions"><button class="btn" id="fwUpload">Upload and restart</button></div>
-    <p class="note" id="fwNote">The Edge rolls back to the current firmware if the new one does not start cleanly.</p>
+    <p class="note" id="fwNote">The Edge checks the new firmware for up to two minutes and goes back to the current one by itself if something stops working.</p>
+    <p class="cap hidden" id="fwState"></p>
   </div>
   <div class="card">
     <div class="label">About</div>
@@ -630,7 +666,7 @@ function showTab(name) {
   $$("section.tab").forEach((s) => s.classList.toggle("active", s.id === "tab-" + name));
   if (name === "mesh") refreshMesh();
   if (name === "wifi") { Live.mark("wifi"); refreshWifi(); }
-  if (name === "obs") Live.mark("obs");
+  if (name === "obs") { Live.mark("obs"); refreshWatch(); }
   if (name === "settings") fillSettings();
   if (name === "context") Ctx.open(); else Ctx.close();
 }
@@ -713,6 +749,10 @@ function renderStatus(s) {
   const sm = s.stream || {};
   kv("#logKv", [["Stored", g.count + " of " + g.capacity + (g.deleted_after_sync ? " (" + g.deleted_after_sync + " deleted after the phone synced them)" : "")], ["Oldest / newest", g.count ? g.oldest + " / " + g.head : "-"], ["State", g.erasing ? "erasing" : "ready"],
     ["Phone hand-off", sm.active ? "on: new records go to the phone (" + sm.delivered + " confirmed, " + sm.unconfirmed + " waiting)" : "off: new records are stored here" + (sm.written_to_flash ? " (" + sm.written_to_flash + " stored after hand-offs ended)" : "")]]);
+  const fw = s.firmware || {}, fst = $("#fwState");
+  fst.textContent = fw.on_trial ? "The new firmware is being checked. Leave the Edge powered for two minutes." : fw.went_back_from ? "The last update, " + fw.went_back_from + ", did not work properly on this Edge, so it went back to the firmware before it." : "";
+  fst.classList.toggle("hidden", !fst.textContent);
+  $("#crashCard").classList.toggle("hidden", !s.crash_report);
   const banner = $("#meshBanner");
   if (!m.radio_present) { banner.textContent = "The LoRa radio did not respond."; banner.classList.remove("hidden"); }
   else if (!m.region) { banner.textContent = "Set the LoRa region in Settings before the Edge can send or receive on the mesh."; banner.classList.remove("hidden"); }
@@ -790,7 +830,8 @@ $("#pairBtn").onclick = () => run({ cmd: "pairing_open", seconds: 120 }, "Pairin
 const REC_SIZE = 256;
 const REC_TYPES = { 1: "ble", 2: "wifi_ap", 3: "wifi_probe", 4: "mesh_text", 5: "event" };
 const AUTH = { 0: "open", 1: "wep", 2: "wpa", 3: "wpa2", 4: "wpa3", 5: "wpa2_wpa3", 6: "enterprise", 7: "owe" };
-const EVENTS = { 1: "boot", 2: "mode", 3: "time_set", 4: "log_erased", 5: "config", 6: "firmware", 7: "brief sightings counted" };
+const EVENTS = { 1: "boot", 2: "mode", 3: "time_set", 4: "log_erased", 5: "config", 6: "firmware", 7: "brief sightings counted", 8: "watchlist" };
+const PHY = { 1: "1M", 2: "2M", 3: "coded" };
 const utf8 = new TextDecoder("utf-8");
 const hexb = (u8) => [...u8].map((b) => b.toString(16).padStart(2, "0")).join("");
 const mac = (u8) => [...u8].map((b) => b.toString(16).padStart(2, "0")).join(":");
@@ -815,7 +856,14 @@ function decodeRecord(buf, off) {
     const al = Math.min(B(16), 31), rl = Math.min(B(17), 31), adv = u8.subarray(b + 18, b + 18 + al), rsp = u8.subarray(b + 49, b + 49 + rl);
     Object.assign(r, { origin: "EdgeBle", addr: mac(u8.subarray(b, b + 6)), addr_type: B(6) ? "random" : "public", pdu: B(7), connectable: (B(11) & 4) !== 0, rssi: rssi(8), count: U32(12), adv: hexb(adv) });
     if (B(11) & 2) r.rsp = hexb(rsp);
-    const n = adName(adv) || adName(rsp); if (n) r.name = n;
+    let ext = null;
+    if (B(11) & 8) {
+      ext = u8.subarray(b + 84, b + 84 + Math.min(B(83), 140));
+      Object.assign(r, { extended: true, phy: PHY[B(80) & 15] || "none", phy2: PHY[B(80) >> 4] || "none", ext: hexb(ext), ext_cut: (B(11) & 16) !== 0 });
+      if (B(81) !== 255) r.sid = B(81);
+      if (I8(82) !== 127) r.tx_power = I8(82);
+    }
+    const n = adName(adv) || adName(rsp) || (ext && adName(ext)); if (n) r.name = n;
   } else if (type === 2) {
     const f = B(11), sl = Math.min(B(18), 32);
     Object.assign(r, { origin: "EdgeWifi", bssid: mac(u8.subarray(b, b + 6)), ssid: (f & 1) || !sl ? null : txt(u8.subarray(b + 19, b + 19 + sl)), hidden: (f & 1) !== 0,
@@ -869,13 +917,45 @@ function renderObs() {
     if (r.count) meta.push(r.count + " reports");
     if (r.channel && r.type !== "mesh_text") meta.push("ch " + r.channel);
     if (r.auth) meta.push(r.auth);
+    if (r.extended) meta.push(r.phy === "coded" || r.phy2 === "coded" ? "Bluetooth 5 long range" : "Bluetooth 5");
     if (r.continues) meta.push("still heard");
     meta.push(recTime(r), "#" + r.seq);
     g.append(top, el("div", "s", meta.join(" · ")));
-    li.append(g, chip(r.provenance));
+    li.append(g);
+    const addr = r.addr || r.bssid || r.mac;
+    if (addr && S.status && S.status.mode !== "mesh") {
+      const w = el("button", "btn small", "Watch");
+      w.onclick = () => { $("#watchKind").value = "address"; watchForm(); $("#watchValue").value = addr; $("#watchLabel").value = (r.name || r.ssid || "").slice(0, 20); $("#watchLabel").focus(); };
+      li.append(w);
+    }
+    li.append(chip(r.provenance));
     return li;
   }));
 }
+const WATCH_FIELD = { address: ["Address", "aa:bb:cc:dd:ee:ff"], prefix: ["First half of the address", "aa:bb:cc"], name: ["Text in the name", "At least 2 characters"] };
+const WATCH_TEXT = { address: (w) => w.value, prefix: (w) => "addresses starting " + w.value, name: (w) => "names containing “" + w.value + "”", drone: () => "anything that sends Remote ID" };
+function watchForm() {
+  const f = WATCH_FIELD[$("#watchKind").value];
+  $("#watchValueBox").classList.toggle("hidden", !f);
+  if (f) { $("#watchValueBox label").textContent = f[0]; $("#watchValue").placeholder = f[1]; }
+}
+$("#watchKind").onchange = () => { $("#watchValue").value = ""; watchForm(); };
+function renderWatch(list) {
+  $("#watchRows").replaceChildren(...(list.length ? list.map((w) => {
+    const li = el("li", "row"), g = el("div", "grow");
+    g.append(el("div", "t", w.label), el("div", "s", WATCH_TEXT[w.kind](w) + " · " + (w.heard_ago_s === undefined ? "not heard since the start" : "heard " + ago(w.heard_ago_s * 1000)) + (w.alerts ? " · " + w.alerts + (w.alerts === 1 ? " alert" : " alerts") : "")));
+    const b = el("button", "btn small", "Remove");
+    b.onclick = async () => { const j = await run({ cmd: "watchlist_remove", entry: w.entry }, "Removed " + w.label); if (j) renderWatch(j.watchlist); };
+    li.append(g, b);
+    return li;
+  }) : [el("li", "cap", "Nothing on the list yet.")]));
+}
+async function refreshWatch() { if (!S.status || S.status.mode === "mesh") return; const j = await run({ cmd: "watchlist" }); if (j) renderWatch(j.watchlist); }
+$("#watchAdd").onclick = async () => {
+  const kind = $("#watchKind").value;
+  const j = await run({ cmd: "watchlist_add", kind, value: kind === "drone" ? undefined : $("#watchValue").value.trim(), label: $("#watchLabel").value.trim() || undefined }, "Added to the watchlist");
+  if (j) { renderWatch(j.watchlist); $("#watchValue").value = $("#watchLabel").value = ""; }
+};
 function addObs(r) { if (obs.some((o) => o.seq === r.seq)) return; obs.unshift(r); obs.sort((a, b) => b.seq - a.seq); if (obs.length > 300) obs.length = 300; renderObs(); }
 $("#loadRecent").onclick = async () => {
   const head = S.status ? S.status.log.head : 0;
@@ -883,13 +963,13 @@ $("#loadRecent").onclick = async () => {
   try { (await fetchRecords(from, 60)).forEach(addObs); } catch (e) { toast(e.message); }
 };
 $("#clearView").onclick = () => { obs.length = 0; $("#obsList").replaceChildren(el("li", "cap", "View cleared. Records stay on the Edge.")); };
+function saveFile(blob, what) { const a = el("a"); a.href = URL.createObjectURL(blob); a.download = "sotreus-edge-" + (S.info ? S.info.suffix : "") + "-" + what; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); }
 $("#downloadAll").onclick = async () => {
   try {
     toast("Reading records from the Edge…");
     const all = []; let from = 0;
     for (;;) { const part = await fetchRecords(from, 2000); if (!part.length) break; all.push(...part); from = part[part.length - 1].seq + 1; if (part.length < 2000) break; }
-    const a = el("a"); a.href = URL.createObjectURL(new Blob([all.map((x) => JSON.stringify(x)).join("\n") + "\n"], { type: "application/x-ndjson" }));
-    a.download = "sotreus-edge-" + (S.info ? S.info.suffix : "") + "-records.ndjson"; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    saveFile(new Blob([all.map((x) => JSON.stringify(x)).join("\n") + "\n"], { type: "application/x-ndjson" }), "records.ndjson");
   } catch (e) { toast(e.message); }
 };
 
@@ -1307,6 +1387,7 @@ async function fillSettings() {
   $("#nodeIdNote").textContent = "Mesh node ID " + m.node_id + ". It is random and not derived from any hardware address.";
   if (S.info) kv("#aboutKv", [["Product", "Sotreus Edge · sotreus.com"], ["Made by", (S.info.vendor || "NetSepio LLC") + " · netsepio.com"], ["Firmware", S.info.fw + " (ESP-IDF " + S.info.idf + ")"], ["Hardware", S.info.hw], ["Device", S.info.suffix + " · boot " + S.info.boot]]);
   CtxSettings.fill();
+  fillCrash();
 }
 $("#chanAdd").onclick = () => { const n = $("#chanRows").children.length; if (n < 8) $("#chanRows").append(chanRow({ name: "", psk: "default", position_precision: 32 }, n)); else toast("At most 8 channels"); };
 function meshSettings() {
@@ -1357,6 +1438,50 @@ $("#reboot").onclick = () => confirmRun("Restart the Edge?", "It is back in abou
 $("#eraseLog").onclick = () => confirmRun("Erase all records?", "Records not yet synced to a phone are lost. Record numbers are never reused.", { cmd: "log_erase", confirm: true }, "Erasing records in the background", "Erase", true);
 $("#forget").onclick = () => confirmRun("Forget paired phones?", "Every paired phone is removed and pairing opens again.", { cmd: "ble_forget_all", confirm: true }, "Paired phones removed", "Forget", true);
 $("#factory").onclick = () => confirmRun("Factory reset?", "Erases all settings, Wi-Fi networks, pairings, the device identity and every record, then restarts.", { cmd: "factory_reset", confirm: true }, "Erasing and restarting", "Erase everything", true);
+async function fillCrash() {
+  if (!S.status || !S.status.crash_report) return;
+  const j = await run({ cmd: "crash" }), c = j && j.crash; if (!c) return;
+  kv("#crashKv", [["What happened", c.reason || "not recorded"], ["Task", c.task || "-"], ["Firmware", c.this_firmware ? "the one running now" : "an earlier or later one"], ["Size", Math.round(c.size / 1024) + " KB"]]);
+}
+async function postJson(url, body) {
+  const r = await fetch(url, { method: "POST", headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (r.status === 401) { lock(); throw new Error("Session ended"); }
+  if (!r.ok) throw new Error(((await r.json().catch(() => ({}))).error) || "The Edge refused");
+  return r;
+}
+function bkBusy(on) { $("#bkSave").disabled = $("#bkRestore").disabled = on; }
+$("#bkSave").onclick = async () => {
+  const passphrase = $("#bkPass").value;
+  if (new TextEncoder().encode(passphrase).length < 10) return toast("Choose a passphrase of at least 10 characters");
+  bkBusy(true); toast("Encrypting, this takes a few seconds…");
+  try { saveFile(await (await postJson("/api/backup", { passphrase })).blob(), "backup.json"); toast("Backup saved. Keep the passphrase somewhere safe."); }
+  catch (e) { toast(e.message); }
+  bkBusy(false);
+};
+$("#bkRestore").onclick = async () => {
+  const file = $("#bkFile").files[0], passphrase = $("#bkPass").value, mesh_identity = $("#bkId").checked;
+  if (!file) return toast("Choose a backup file");
+  if (!passphrase) return toast("Enter the passphrase of this backup");
+  let backup;
+  try { backup = JSON.parse(await file.text()); } catch { backup = null; }
+  if (!backup || !backup.sotreus_edge_backup) return toast("This is not a Sotreus Edge backup");
+  const when = backup.saved_unix_ms ? " from " + new Date(backup.saved_unix_ms).toLocaleString() : "";
+  const mine = S.info && backup.edge === S.info.suffix ? "this Edge" : "Edge " + backup.edge;
+  if (!await ask("Restore this backup?", [para("Replaces the settings, Wi-Fi networks and watchlist on this Edge with those of " + mine + when + ", then restarts." + (mesh_identity ? " It also takes over that mesh identity." : ""))], "Restore")) return;
+  bkBusy(true); toast("Checking the backup…");
+  try { await postJson("/api/restore", { passphrase, mesh_identity, backup }); toast("Restored. The Edge is restarting."); $("#bkPass").value = ""; }
+  catch (e) { toast(e.message); }
+  bkBusy(false);
+};
+$("#crashGet").onclick = async () => {
+  try {
+    const r = await fetch("/api/crash", { headers: { "Authorization": "Bearer " + token } });
+    if (r.status === 401) { lock(); return; }
+    if (!r.ok) throw new Error((await r.json()).error || "Download failed");
+    saveFile(await r.blob(), "crash.bin");
+  } catch (e) { toast(e.message); }
+};
+$("#crashDel").onclick = async () => { if (await confirmRun("Delete the crash report?", "It cannot be brought back. Download it first if someone is looking into the problem.", { cmd: "crash_erase" }, "Crash report deleted", "Delete", true)) refreshStatus(); };
 $("#fwUpload").onclick = async () => {
   const f = $("#fwFile").files[0]; if (!f) { toast("Choose a .bin file first"); return; }
   if (!await ask("Update firmware?", [para("Upload " + f.name + " (" + Math.round(f.size / 1024) + " KB) and restart into it.")], "Upload")) return;
@@ -1948,7 +2073,7 @@ const Live = {
     const tab = this.tab();
     if (tab === "mesh" && (force || this.due("mesh"))) await refreshMesh();
     else if (tab === "wifi" && (force || this.due("wifi"))) { this.mark("wifi"); await refreshWifi("list-only"); }
-    else if (tab === "obs" && (force || (this.due("obs") && !this.wsAlive()))) { this.mark("obs"); await this.pollRecords(); }
+    else if (tab === "obs" && (force || this.due("obs"))) { this.mark("obs"); if (force || !this.wsAlive()) await this.pollRecords(); await refreshWatch(); }
   },
   async tick() {
     if (!token || document.visibilityState !== "visible" || Live.busy) return;
@@ -1986,6 +2111,7 @@ function connectWs() {
       if (e.ev === "status") renderStatus(e.status);
       else if (e.ev === "obs") addObs(e.rec);
       else if (e.ev === "mode") refreshStatus();
+      else if (e.ev === "watch_alert") { toast(e.label + " arrived (" + e.heard + ", " + e.rssi + " dBm)"); if ($("#tab-obs").classList.contains("active")) refreshWatch(); }
       else if (e.ev === "mesh_rx" || e.ev === "mesh_tx" || e.ev === "mesh_node" || e.ev === "mesh_waypoint" || e.ev === "mesh_tak") { if ($("#tab-mesh").classList.contains("active")) refreshMesh(); if (e.ev === "mesh_rx") toast("Mesh message from " + nodeName(e.msg.from)); }
       else if (e.ev === "mesh_traceroute") { onTraceroute(e); toast("Route check to " + nodeName(e.to) + " came back"); }
       else if (e.ev === "mesh_admin" || e.ev === "mesh_rhw") toast((e.ev === "mesh_admin" ? "Remote admin from " : "Remote GPIO from ") + nodeName(e.from) + ": " + e.outcome);

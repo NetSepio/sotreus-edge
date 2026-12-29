@@ -28,6 +28,10 @@
 #include "mesh.h"
 #include "sense.h"
 
+#if !CONFIG_BT_NIMBLE_EXT_ADV
+#error "This sdkconfig is from an older version. Delete sdkconfig and build again: it is made from sdkconfig.defaults."
+#endif
+
 static const char *TAG = "ble";
 
 void ble_store_config_init(void);
@@ -193,7 +197,7 @@ static int conn_count(void);
 /* Runs on the host task, which may walk the link list. */
 static void close_cb(struct ble_npl_event *ev)
 {
-    if (ble_gap_adv_active()) ble_gap_adv_stop();
+    if (ble_gap_ext_adv_active(0)) ble_gap_ext_adv_stop(0);
     handles_t l = {0};
     ble_gap_conn_foreach_handle(collect_handle, &l);
     for (int k = 0; k < l.n; k++) ble_gap_terminate(l.h[k], BLE_ERR_REM_USER_CONN_TERM);
@@ -491,15 +495,11 @@ static void scan_apply(void)
         s_scanning = false;
     }
     if (!s_scan_want) return;
-    struct ble_gap_disc_params dp = {
-        .itvl = 160,   /* 100 ms */
-        .window = 80,  /* 50 ms: leaves air time for Wi-Fi and the app link */
-        .filter_policy = 0,
-        .limited = 0,
-        .passive = s_scan_active_mode ? 0 : 1,
-        .filter_duplicates = 0,
-    };
-    int rc = ble_gap_disc(s_own_addr_type, BLE_HS_FOREVER, &dp, gap_event, NULL);
+    /* 50 of every 100 ms on the normal PHY, which leaves air time for Wi-Fi and the app link, and 25 of every 200 ms
+     * on the long-range (coded) PHY. Extended advertising starts on either. */
+    struct ble_gap_ext_disc_params normal = {.itvl = 160, .window = 80, .passive = s_scan_active_mode ? 0 : 1};
+    struct ble_gap_ext_disc_params coded = {.itvl = 320, .window = 40, .passive = s_scan_active_mode ? 0 : 1};
+    int rc = ble_gap_ext_disc(s_own_addr_type, 0, 0, 0, 0, 0, &normal, &coded, gap_event, NULL);
     if (rc == 0) {
         s_scanning = true;
     } else {
@@ -520,15 +520,34 @@ void edge_ble_scan_stop(void)
     scan_apply();
 }
 
-static void on_disc(const struct ble_gap_disc_desc *d)
+static void on_disc(const struct ble_gap_ext_disc_desc *d)
 {
-    sense_ble_report_t r = {
-        .addr_type = d->addr.type & 1,
-        .evt_type = d->event_type,
-        .rssi = d->rssi,
-    };
+    sense_ble_report_t r = {.addr_type = d->addr.type & 1, .rssi = d->rssi};
+    size_t max = 31;
+    if (d->props & BLE_HCI_ADV_LEGACY_MASK) {
+        r.evt_type = d->legacy_event_type;
+    } else {
+        /* Long data arrives in pieces: the first one fills what we keep, the rest is skipped. */
+        static struct {
+            bool on;
+            uint8_t sid;
+            ble_addr_t addr;
+        } part;
+        bool rest = part.on && part.sid == d->sid && memcmp(&part.addr, &d->addr, sizeof(part.addr)) == 0;
+        part.on = d->data_status == BLE_GAP_EXT_ADV_DATA_STATUS_INCOMPLETE;
+        part.sid = d->sid;
+        part.addr = d->addr;
+        if (rest) return;
+        r.extended = true;
+        r.evt_type = d->props & BLE_HCI_ADV_CONN_MASK ? 0 : d->props & BLE_HCI_ADV_SCAN_MASK ? 2 : 3;
+        r.phy = (uint8_t)((d->prim_phy & 0x0f) | d->sec_phy << 4);
+        r.sid = d->sid;
+        r.tx_power = d->tx_power;
+        max = sizeof(r.data);
+        r.cut = d->length_data > max || d->data_status != BLE_GAP_EXT_ADV_DATA_STATUS_COMPLETE;
+    }
     for (int i = 0; i < 6; i++) r.addr[i] = d->addr.val[5 - i];
-    r.len = d->length_data > 31 ? 31 : d->length_data;
+    r.len = (uint8_t)(d->length_data > max ? max : d->length_data);
     memcpy(r.data, d->data, r.len);
     sense_feed_ble(&r);
     mesh_pax_seen(false, r.addr); /* paxcounter (Mesh mode, opt-in): counts only */
@@ -536,10 +555,24 @@ static void on_disc(const struct ble_gap_disc_desc *d)
 
 /* ---- Advertising / pairing ---------------------------------------------------- */
 
+static int set_adv_data(const struct ble_hs_adv_fields *f, bool rsp)
+{
+    struct os_mbuf *m = os_msys_get_pkthdr(BLE_HS_ADV_MAX_SZ, 0);
+    if (!m) return BLE_HS_ENOMEM;
+    int rc = ble_hs_adv_set_fields_mbuf(f, m);
+    if (rc) {
+        os_mbuf_free_chain(m);
+        return rc;
+    }
+    return rsp ? ble_gap_ext_adv_rsp_set_data(0, m) : ble_gap_ext_adv_set_data(0, m); /* both free m */
+}
+
+/* Scanning for Bluetooth 5 needs the extended commands for advertising too; legacy_pdu keeps what goes on the air the
+ * same as before, so Bluetooth 4 phones still see the Edge. */
 static void advertise(void)
 {
     if (!s_synced || s_closing) return;
-    if (ble_gap_adv_active()) ble_gap_adv_stop();
+    if (ble_gap_ext_adv_active(0)) ble_gap_ext_adv_stop(0);
     if (conn_count() >= MAX_CONN) return;
 
     bool pairing = pairing_open();
@@ -549,9 +582,6 @@ static void advertise(void)
     f.uuids128 = (ble_uuid128_t *)&UUID_SVC;
     f.num_uuids128 = 1;
     f.uuids128_is_complete = 1;
-    int rc = ble_gap_adv_set_fields(&f);
-    if (rc) ESP_LOGW(TAG, "adv fields: %d", rc);
-
     /* The name (with the random suffix shown on the display) only while pairing. */
     struct ble_hs_adv_fields rsp = {0};
     if (pairing) {
@@ -559,19 +589,26 @@ static void advertise(void)
         rsp.name_len = (uint8_t)strlen(s_name);
         rsp.name_is_complete = 1;
     }
-    ble_gap_adv_rsp_set_fields(&rsp);
 
     int64_t now = edge_uptime_ms();
     bool fast = pairing || now < s_fast_until;
     /* A fast window ends by itself (ADV_COMPLETE), which restarts advertising slowly. */
-    int32_t duration = pairing || !fast ? BLE_HS_FOREVER : (int32_t)(s_fast_until - now);
-    struct ble_gap_adv_params p = {
-        .conn_mode = BLE_GAP_CONN_MODE_UND,
-        .disc_mode = pairing ? BLE_GAP_DISC_MODE_GEN : BLE_GAP_DISC_MODE_NON,
+    int duration = pairing || !fast ? 0 : (int)((s_fast_until - now + 9) / 10); /* 10 ms units, 0 = no end */
+    struct ble_gap_ext_adv_params p = {
+        .connectable = 1,
+        .scannable = 1,
+        .legacy_pdu = 1,
         .itvl_min = fast ? 160 : 1600,  /* 100 ms while pairing or reconnecting, 1 s otherwise */
         .itvl_max = fast ? 240 : 1920,
+        .own_addr_type = s_own_addr_type,
+        .primary_phy = BLE_HCI_LE_PHY_1M,
+        .secondary_phy = BLE_HCI_LE_PHY_1M,
+        .tx_power = 127, /* no preference */
     };
-    rc = ble_gap_adv_start(s_own_addr_type, NULL, duration, &p, gap_event, NULL);
+    int rc = ble_gap_ext_adv_configure(0, &p, NULL, gap_event, NULL);
+    if (rc == 0) rc = set_adv_data(&f, false);
+    if (rc == 0) rc = set_adv_data(&rsp, true);
+    if (rc == 0) rc = ble_gap_ext_adv_start(0, duration, 0);
     if (rc == BLE_HS_ENOMEM) {
         ESP_LOGW(TAG, "adv start: no free link slot (rc %d)", rc);
     } else if (rc && rc != BLE_HS_EALREADY) {
@@ -771,8 +808,8 @@ esp_err_t edge_ble_full_size(int conn, int set, bool *stored, bool *this_link)
 static int gap_event(struct ble_gap_event *event, void *arg)
 {
     switch (event->type) {
-    case BLE_GAP_EVENT_DISC:
-        on_disc(&event->disc);
+    case BLE_GAP_EVENT_EXT_DISC:
+        on_disc(&event->ext_disc);
         return 0;
 
     case BLE_GAP_EVENT_DISC_COMPLETE:
@@ -1019,6 +1056,11 @@ esp_err_t edge_ble_init(void)
     esp_timer_create(&ta, &s_tick);
     esp_timer_start_periodic(s_tick, 1000 * 1000);
     return ESP_OK;
+}
+
+bool edge_ble_ready(void)
+{
+    return s_synced;
 }
 
 void edge_ble_get_info(edge_ble_info_t *o)

@@ -10,6 +10,8 @@
 /* ---- EDGE_REC_BLE -------------------------------------------------------- */
 #define EDGE_BLEF_SCAN_RSP     0x02 /* rsp[] holds a scan response */
 #define EDGE_BLEF_CONNECTABLE  0x04
+#define EDGE_BLEF_EXTENDED     0x08 /* Bluetooth 5 extended advertising: the ext_ fields are present */
+#define EDGE_BLEF_EXT_CUT      0x10 /* the device sent more data than ext[] holds */
 
 typedef struct __attribute__((packed)) {
     uint8_t addr[6];        /* display order (MSB first) */
@@ -22,9 +24,20 @@ typedef struct __attribute__((packed)) {
     uint32_t count;         /* advertising reports heard in this window */
     uint8_t adv_len;
     uint8_t rsp_len;
-    uint8_t adv[31];
+    uint8_t adv[31];        /* extended: the whole AD structures of ext[] that fit here */
     uint8_t rsp[31];
 } edge_body_ble_t;
+
+/* Extended advertising adds these after the fields above; body_len says how much of ext[] is there. */
+#define EDGE_BLE_EXT_MAX 140
+typedef struct __attribute__((packed)) {
+    edge_body_ble_t b;
+    uint8_t phy;            /* low 4 bits primary, high 4 bits secondary: 1 = 1M, 2 = 2M, 3 = coded (long range) */
+    uint8_t sid;            /* advertising set, 255 none */
+    int8_t tx_power;        /* dBm, 127 unknown */
+    uint8_t ext_len;
+    uint8_t ext[EDGE_BLE_EXT_MAX];
+} edge_body_ble_ext_t;
 
 /* ---- EDGE_REC_WIFI_AP ---------------------------------------------------- */
 #define EDGE_APF_HIDDEN        0x01
@@ -110,6 +123,7 @@ typedef enum {
     EDGE_EVT_CONFIG = 5,
     EDGE_EVT_FIRMWARE = 6,
     EDGE_EVT_BRIEF = 7,      /* brief sightings counted, not kept one by one (full table), detail has the counts */
+    EDGE_EVT_WATCH = 8,      /* something on the watchlist arrived */
 } edge_event_code_t;
 
 typedef struct __attribute__((packed)) {
@@ -119,6 +133,7 @@ typedef struct __attribute__((packed)) {
 } edge_body_event_t;
 
 _Static_assert(sizeof(edge_body_ble_t) <= EDGE_REC_BODY_MAX, "ble body");
+_Static_assert(sizeof(edge_body_ble_ext_t) <= EDGE_REC_BODY_MAX, "extended ble body");
 _Static_assert(sizeof(edge_body_wifi_ap_t) <= EDGE_REC_BODY_MAX, "ap body");
 _Static_assert(sizeof(edge_body_wifi_probe_t) <= EDGE_REC_BODY_MAX, "probe body");
 _Static_assert(sizeof(edge_body_mesh_text_t) <= EDGE_REC_BODY_MAX, "mesh body");

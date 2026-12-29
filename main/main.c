@@ -9,7 +9,6 @@
 #include "esp_app_desc.h"
 #include "esp_event.h"
 #include "esp_log.h"
-#include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -20,13 +19,17 @@
 #include "edge_ble.h"
 #include "edge_config.h"
 #include "edge_console.h"
+#include "edge_crash.h"
 #include "edge_events.h"
+#include "edge_health.h"
 #include "edge_http.h"
 #include "edge_log.h"
 #include "edge_portal.h"
 #include "edge_records.h"
 #include "edge_stream.h"
 #include "edge_time.h"
+#include "edge_watchdog.h"
+#include "edge_watchlist.h"
 #include "edge_wifi.h"
 #include "mesh.h"
 #include "sense.h"
@@ -35,7 +38,6 @@
 static const char *TAG = "edge";
 
 #define STATUS_EVENT_MS     10000
-#define OTA_CONFIRM_MS      30000
 
 static int s_mode = -1;
 
@@ -94,6 +96,7 @@ int edge_app_mode(void)
  * are ended so phones see the drop at once. Its own task: the timer task's stack is too small. */
 static void restart_task(void *arg)
 {
+    edge_health_before_restart();
     edge_stream_close();
     vTaskDelay(pdMS_TO_TICKS(150));
     edge_ble_close(500);
@@ -102,7 +105,7 @@ static void restart_task(void *arg)
 
 static void reboot_cb(void *arg)
 {
-    if (xTaskCreate(restart_task, "restart", 4096, NULL, 10, NULL) != pdPASS) esp_restart();
+    if (xTaskCreate(restart_task, "restart", 5120, NULL, 10, NULL) != pdPASS) esp_restart();
 }
 
 void edge_app_reboot_later(uint32_t delay_ms)
@@ -146,11 +149,13 @@ void app_main(void)
     edge_time_init();
     ESP_ERROR_CHECK(edge_config_init());
     edge_time_load_tz();
+    edge_crash_init();
     if (edge_log_init() != ESP_OK) ESP_LOGE(TAG, "record log unavailable");
     edge_stream_init();
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
     edge_events_init();
+    edge_watchlist_init();
     edge_api_init();
     edge_config_t boot_cfg;
     edge_config_get(&boot_cfg);
@@ -162,6 +167,7 @@ void app_main(void)
     edge_http_start();
     ui_init();
     edge_console_init();
+    edge_watchdog_start();
 
     char detail[64];
     snprintf(detail, sizeof(detail), "fw %s, %s", app->version, reset_reason());
@@ -171,21 +177,11 @@ void app_main(void)
     edge_config_get(&cfg);
     edge_app_apply_mode((edge_mode_t)cfg.mode);
 
-    const esp_partition_t *running = esp_ota_get_running_partition();
-    esp_ota_img_states_t ota_state;
-    bool pending = esp_ota_get_state_partition(running, &ota_state) == ESP_OK &&
-                   ota_state == ESP_OTA_IMG_PENDING_VERIFY;
-    int64_t started = edge_uptime_ms();
     int ticks = 0;
 
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(STATUS_EVENT_MS));
-        if (pending && edge_uptime_ms() - started > OTA_CONFIRM_MS) {
-            /* Ran cleanly for a while: keep this image instead of rolling back. */
-            esp_ota_mark_app_valid_cancel_rollback();
-            pending = false;
-            ESP_LOGI(TAG, "new firmware confirmed");
-        }
+        edge_health_service(); /* after an update: keep the new firmware, or go back */
         if (edge_time_take_first_set()) edge_record_event(EDGE_EVT_TIME_SET, edge_time_source());
         if (++ticks % 6 == 0) {
             sense_stats_t ss;
