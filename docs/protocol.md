@@ -156,7 +156,7 @@ should always send the new field too (`waypoint_id: 0` for a new waypoint).
 | `mesh_tak` | | `tak`: ATAK users heard (callsign, uid, team, role, battery, plugin `v1`/`v2`, `compressed`, `reported_position`, `ago_s`) |
 | `mesh_tak_chat` | `text` (1-200 bytes), `channel` | sends TAK GeoChat to all chat rooms (TAKPacketV2, port 78) |
 | `mesh_tak_position` | `channel` | sends our position as a TAK position report; error when there is no position or the channel's precision is 0 |
-| `mesh_nodes` / `mesh_messages` / `mesh_status` | | node table (up to 64, with key, favourite, ignored, device and environment telemetry, neighbours, reported position) / last 32 messages (with `pki`, `reply_id`, `reaction`) / radio state, role, public key, channel use and own airtime, polite hold, store & forward routers heard, paxcounter counts, `admin` (mode, requests, refused), `store_forward_server` (stored, capacity, who it is sending to), `mqtt` (state, broker, uplinked, downlinked, last error), counters |
+| `mesh_nodes` / `mesh_messages` / `mesh_status` | | node table (up to 64, with key, favourite, ignored, device and environment telemetry, neighbours, reported position) / last 32 messages (with `pki`, `reply_id`, `reaction`) / radio state, role, public key, channel use and own airtime, polite hold, store & forward routers heard, paxcounter counts, `admin` (mode, requests, refused), `store_forward_server` (stored, capacity, who it is sending to), `mqtt` (state, broker, uplinked, downlinked, last error), `counters` (packets, and `radio_restarts`, `radio_resets`, `radio_recalibrations`: see section 7, "Radio upkeep") |
 | `mesh_nodes` with paging | optional `offset` (default 0), optional `limit` (1-64, default 64) | With either parameter: one page of `nodes` in table order, plus `total` and `next` (offset of the next page, `null` on the last), as `live` pages. Without both, the whole table exactly as above. A node first heard between two pages can shift later pages by one. Needs `caps.mesh_nodes_paging`. |
 | `mesh_new_identity` | | new random `node_id` and a new key pair |
 | `regions` | | region and preset names |
@@ -578,6 +578,16 @@ Covered:
   including MQTT uplink/downlink flags.
 * **Persistence.** Nodes, messages and waypoints are saved to the `meshdb`
   partition every 15 minutes and before a restart.
+* **Full node list.** The list holds 64 nodes. When it is full, a new node
+  replaces one known only by number, then one without a public key, then the
+  one unheard for longest. Favourites are never replaced. The "last heard"
+  order is kept across restarts, also when the clock is not set.
+* **Radio upkeep.** Every 5 s the Edge checks that the radio is receiving with
+  its settings. If not, it starts receive again (`radio_restarts`) or, when
+  that is not enough or the settings were lost, resets and sets up the chip
+  (`radio_resets`). Every 60 s, as in Meshtastic, it recalibrates the receiver
+  between packets (`radio_recalibrations`, about 30 ms), which clears a gain
+  left too low by a strong signal.
 
 Not covered:
 

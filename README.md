@@ -121,7 +121,8 @@ idf.py -p /dev/cu.usbserial-0001 erase-flash flash monitor
 If the port is not detected, hold **PRG**, tap **RST**, release **PRG**, then
 retry.
 
-Host tests (no board needed):
+Host tests (no board needed; the radio driver runs against a simulated
+SX1262):
 
 ```bash
 make -C tests/host test
@@ -338,6 +339,12 @@ Verified on a board:
   and downlink of a broker message into the mesh, against a local test broker;
   TLS connection to `mqtt.meshtastic.org:8883`.
 * Store & forward server: sent and downlinked channel text kept in flash.
+* Radio upkeep in Mesh mode, with faults caused on purpose by a test build: a
+  radio dropped to standby or put to sleep receives again after a restart of
+  receive, one that lost its settings after a chip reset. A recalibration takes
+  about 28 ms, leaves the radio's settings as they were, and sending still
+  works after it.
+* Nodes saved by 0.3.1 load, and names, keys and favourites survive a restart.
 * Setup page served gzipped from the Edge. MapLibre (211 KB) loads in about
   2 s over Wi-Fi.
 * `sotreus-96ff.local` resolves; `_sotreus._tcp` is browsable.
@@ -375,6 +382,9 @@ Not yet verified:
 * The Context relay on Cloudflare itself. Its code was run locally under
   Node against the live feeds.
 * OTA upload
+* Radio upkeep: receiving packets from another node before and after a
+  recalibration, and the effect on a receiver whose gain is really stuck
+* Replacing nodes in a full node list (host-tested)
 
 ## License
 

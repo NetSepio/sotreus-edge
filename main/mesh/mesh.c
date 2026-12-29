@@ -33,6 +33,7 @@
 #include "mesh_admin.h"
 #include "mesh_crypto.h"
 #include "mesh_mqtt.h"
+#include "mesh_nodes.h"
 #include "mesh_pb_ext.h"
 #include "mesh_radio.h"
 #include "mesh_sfdb.h"
@@ -53,6 +54,8 @@ static const char *TAG = "mesh";
 #define MAX_SF_ROUTERS  4
 #define PAX_SLOTS       256
 #define SAVE_EVERY_MS   (15 * 60 * 1000)
+#define RX_CHECK_MS     5000    /* is the radio still receiving? */
+#define RX_RECAL_MS     60000   /* receiver recalibration, as often as Meshtastic */
 
 #define REQ_START   0x01
 #define REQ_STOP    0x02
@@ -127,7 +130,7 @@ typedef struct {
         int8_t snr_x4;
     } nb[MAX_NB];
     /* runtime only */
-    int64_t last_heard_up;
+    int64_t last_heard_up;   /* uptime in ms; below 0 = not heard since the restart (mesh_node_restored_rank) */
     int64_t last_nodeinfo_reply;
     bool key_ok;
     uint8_t shared[32];
@@ -197,6 +200,7 @@ static tx_item_t s_tx_cur;
 static int64_t s_tx_started;
 static uint32_t s_tx_airtime;
 static int64_t s_rx_activity;
+static int64_t s_next_rx_check, s_next_rx_recal;
 
 static uint32_t s_air_tx_min[60];
 static int64_t s_air_min_start;
@@ -232,7 +236,7 @@ static int64_t s_detect_sent;
 
 static struct {
     uint32_t rx_ok, rx_bad, rx_undecoded, rx_dupe, rx_pki, tx_ok, relayed, relay_cancelled, tx_dropped,
-        preambles, headers, ignored;
+        preambles, headers, ignored, radio_restarts, radio_resets, radio_recals;
 } s_st;
 
 static const char *ROLE_NAMES[] = {"CLIENT", "CLIENT_MUTE", "ROUTER", "ROUTER_CLIENT", "REPEATER", "TRACKER",
@@ -317,10 +321,13 @@ static seen_t *seen_add(uint32_t from, uint32_t id, uint32_t to)
 
 /* ---- Node database ---------------------------------------------------------------- */
 
+/* When the list is full, a new node replaces the least useful one: nodes we only know by number go first, then nodes
+ * without a public key (as in Meshtastic), then the longest unheard. */
 static node_t *node_get(uint32_t num, bool create)
 {
     if (!s_nodes || num == 0 || num == MT_BROADCAST) return NULL;
     node_t *victim = NULL;
+    uint8_t victim_value = 0;
     for (int i = 0; i < MAX_NODES; i++) {
         if (s_nodes[i].num == num) return &s_nodes[i];
     }
@@ -332,7 +339,11 @@ static node_t *node_get(uint32_t num, bool create)
             break;
         }
         if (n->flags & NF_FAV) continue; /* favourites are never evicted */
-        if (!victim || n->last_heard_up < victim->last_heard_up) victim = n;
+        uint8_t value = mesh_node_value((n->flags & NF_USER) != 0, (n->flags & NF_PKC) != 0);
+        if (!victim || mesh_node_leaves_first(value, n->last_heard_up, victim_value, victim->last_heard_up)) {
+            victim = n;
+            victim_value = value;
+        }
     }
     if (!victim) return NULL;
     memset(victim, 0, sizeof(*victim));
@@ -2146,6 +2157,7 @@ static void process_rx(uint8_t *buf, size_t len, int16_t rssi, float snr)
     }
 
     /* ---- relay decision ---- */
+    n = node_get(h.from, false); /* a packet about a third node can have replaced the sender in a full list */
     uint8_t role = s_cfg.mx.role;
     uint8_t mode = s_cfg.rebroadcast;
     bool relay = h.to != s_me && mt_hop_limit(&h) > 0 && s_cfg.mx.tx_enabled && role != EDGE_ROLE_CLIENT_MUTE &&
@@ -2283,16 +2295,26 @@ static void db_load(void)
     bool ok = a_first ? (db_read_slot(p, 0, &a) || db_read_slot(p, DB_SLOT, &b))
                       : (db_read_slot(p, DB_SLOT, &b) || db_read_slot(p, 0, &a));
     if (!ok) return;
-    /* Times from before this boot: convert to this boot's uptime when the clock is known. */
-    int64_t up = now_ms();
-    uint32_t nowu = now_unix_s();
+    int64_t heard[MAX_NODES];
+    uint32_t heard_s[MAX_NODES];
+    size_t n_heard = 0;
+    for (int i = 0; i < MAX_NODES; i++) {
+        if (!s_nodes[i].num) continue;
+        heard[n_heard] = s_nodes[i].last_heard_up;
+        heard_s[n_heard++] = s_nodes[i].last_heard_s;
+    }
+    size_t k = 0;
     for (int i = 0; i < MAX_NODES; i++) {
         node_t *n = &s_nodes[i];
         n->key_ok = false;
         n->last_nodeinfo_reply = 0;
-        n->last_heard_up = (nowu && n->last_heard_s && n->last_heard_s <= nowu) ? up - (int64_t)(nowu - n->last_heard_s) * 1000 : 0;
-        if (n->num && is_ignored(n->num)) n->flags |= NF_IGNORE;
+        if (!n->num) continue;
+        n->last_heard_up = mesh_node_restored_rank(heard, heard_s, n_heard, k++);
+        if (is_ignored(n->num)) n->flags |= NF_IGNORE;
     }
+    /* Message times from before this boot: convert to this boot's uptime when the clock is known. */
+    int64_t up = now_ms();
+    uint32_t nowu = now_unix_s();
     int64_t newest = -1;
     for (int i = 0; i < MAX_MSGS; i++) {
         msg_t *m = &s_msgs[i];
@@ -2542,6 +2564,8 @@ static void do_start(void)
     s_next_pax = t + (int64_t)s_cfg.mx.pax_interval_s * 1000;
     s_next_save = t + SAVE_EVERY_MS;
     s_next_lost = t + 30000;
+    s_next_rx_check = t + RX_CHECK_MS;
+    s_next_rx_recal = t + RX_RECAL_MS;
 }
 
 static void do_stop(void)
@@ -2664,6 +2688,35 @@ static void service_tx(void)
         s_tx_airtime = air;
     } else {
         sx1262_start_rx();
+    }
+}
+
+/* The radio can drop out of receive without an interrupt, and its receiver can stick at the wrong gain after a strong
+ * signal. Neither shows by itself: the Edge would just hear less, or nothing. */
+static void service_radio(void)
+{
+    if (s_tx_busy) return;
+    int64_t t = now_ms();
+    if (t >= s_next_rx_check) {
+        s_next_rx_check = t + RX_CHECK_MS;
+        sx1262_rx_check_t r = sx1262_check_rx();
+        if (r != SX_RX_OK) s_rx_activity = 0;
+        if (r == SX_RX_RESTARTED) {
+            s_st.radio_restarts++;
+        } else if (r == SX_RX_RESET) {
+            s_st.radio_resets++;
+            s_next_rx_recal = t + RX_RECAL_MS; /* the reset calibrated it */
+            ESP_LOGW(TAG, "radio reset to get it receiving again");
+        } else if (r == SX_RX_FAILED) {
+            s_next_rx_check = t + 60000; /* an attempt on a dead radio holds the mesh for about a second */
+            s_next_rx_recal = s_next_rx_check + RX_RECAL_MS;
+            ESP_LOGE(TAG, "radio does not receive; next attempt in 60 s");
+        }
+    }
+    if (t >= s_next_rx_recal) {
+        if (channel_busy() || sx1262_get_irq()) return; /* a packet is arriving: next pass */
+        s_next_rx_recal = t + RX_RECAL_MS;
+        if (sx1262_recalibrate() == ESP_OK) s_st.radio_recals++;
     }
 }
 
@@ -2840,6 +2893,7 @@ static void mesh_task(void *arg)
                 if (sx1262_dio1_high()) handle_irq();
                 service_pending();
                 service_tx();
+                service_radio();
                 service_periodic();
             }
         }
@@ -3210,6 +3264,9 @@ cJSON *mesh_status_json(void)
     cJSON_AddNumberToObject(st, "tx_dropped", s_st.tx_dropped);
     cJSON_AddNumberToObject(st, "preambles", s_st.preambles);
     cJSON_AddNumberToObject(st, "headers", s_st.headers);
+    cJSON_AddNumberToObject(st, "radio_restarts", s_st.radio_restarts);
+    cJSON_AddNumberToObject(st, "radio_resets", s_st.radio_resets);
+    cJSON_AddNumberToObject(st, "radio_recalibrations", s_st.radio_recals);
     if (s_running && s_region && s_radio_ok) {
         static const char *MODES[] = {"?", "?", "standby_rc", "standby_xosc", "fs", "rx", "tx", "?"};
         cJSON *radio = cJSON_AddObjectToObject(o, "radio");

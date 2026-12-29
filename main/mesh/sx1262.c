@@ -54,6 +54,8 @@ static spi_device_handle_t s_spi;
 static TaskHandle_t s_task;
 static bool s_present;
 static bool s_asleep;
+static sx1262_cfg_t s_cfg;      /* last configuration, applied again after a reset or recalibration */
+static bool s_configured;
 static uint8_t s_preamble_hi, s_preamble_lo;
 static uint8_t s_txbuf[264] __attribute__((aligned(4)));
 static uint8_t s_rxbuf[264] __attribute__((aligned(4)));
@@ -141,6 +143,60 @@ static esp_err_t set_standby(void)
     return cmd(OP_SET_STANDBY, &p, 1);
 }
 
+/* Oscillator, full calibration, and the settings that do not depend on the LoRa parameters. Needs STDBY_RC. */
+static void setup_base(void)
+{
+#if CONFIG_EDGE_LORA_TCXO_MV > 0
+    /* 1.8 V TCXO (code 0x02), 5 ms start-up = 320 * 15.625 us. */
+    uint8_t v = CONFIG_EDGE_LORA_TCXO_MV >= 3300 ? 0x07 : CONFIG_EDGE_LORA_TCXO_MV >= 3000 ? 0x06
+              : CONFIG_EDGE_LORA_TCXO_MV >= 2700 ? 0x05 : CONFIG_EDGE_LORA_TCXO_MV >= 2400 ? 0x04
+              : CONFIG_EDGE_LORA_TCXO_MV >= 2200 ? 0x03 : CONFIG_EDGE_LORA_TCXO_MV >= 1800 ? 0x02
+              : CONFIG_EDGE_LORA_TCXO_MV >= 1700 ? 0x01 : 0x00;
+    uint8_t p[4] = {v, 0x00, 0x01, 0x40};
+    cmd(OP_DIO3_TCXO, p, 4);
+#endif
+    uint8_t cal = 0x7f;
+    cmd(OP_CALIBRATE, &cal, 1);
+    vTaskDelay(pdMS_TO_TICKS(5));
+    wait_busy(50);
+    uint8_t clr[2] = {0, 0};
+    cmd(OP_CLEAR_ERRORS, clr, 2); /* XOSC start error is expected after switching to TCXO */
+
+    uint8_t one = 0x01;
+    cmd(OP_DIO2_RF_SWITCH, &one, 1);
+    cmd(OP_SET_REGULATOR, &one, 1); /* DC-DC */
+    cmd(OP_SET_PACKET_TYPE, &one, 1); /* LoRa */
+    uint8_t base[2] = {0, 0};
+    cmd(OP_SET_BUF_BASE, base, 2);
+}
+
+/* Hardware reset, then the base setup. The LoRa parameters are gone afterwards. */
+static esp_err_t chip_reset(void)
+{
+    s_asleep = false;
+    gpio_set_level(PIN_LORA_RST, 0);
+    vTaskDelay(pdMS_TO_TICKS(2));
+    gpio_set_level(PIN_LORA_RST, 1);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    if (wait_busy(200) != ESP_OK) {
+        ESP_LOGE(TAG, "radio not responding (BUSY stuck high)");
+        return ESP_ERR_NOT_FOUND;
+    }
+    set_standby();
+    setup_base();
+
+    /* After reset the LoRa sync word register reads 0x14 (private network 0x1424). */
+    uint8_t sw = read_reg(REG_SYNC_WORD_MSB);
+    if (sw != 0x14) {
+        ESP_LOGE(TAG, "unexpected sync word register 0x%02x; radio missing?", sw);
+        return ESP_ERR_NOT_FOUND;
+    }
+    uint8_t errs[2] = {0};
+    cmd_read(OP_GET_ERRORS, NULL, 0, errs, 2);
+    if (errs[0] || errs[1]) ESP_LOGW(TAG, "device errors 0x%02x%02x", errs[0], errs[1]);
+    return ESP_OK;
+}
+
 uint8_t sx1262_chip_mode(void)
 {
     if (!s_present || s_asleep) return 0;
@@ -204,51 +260,8 @@ esp_err_t sx1262_init(TaskHandle_t task)
     err = spi_bus_add_device(SPI2_HOST, &dev, &s_spi);
     if (err != ESP_OK) return err;
 
-    /* Hardware reset. */
-    gpio_set_level(PIN_LORA_RST, 0);
-    vTaskDelay(pdMS_TO_TICKS(2));
-    gpio_set_level(PIN_LORA_RST, 1);
-    vTaskDelay(pdMS_TO_TICKS(10));
-    if (wait_busy(200) != ESP_OK) {
-        ESP_LOGE(TAG, "radio not responding (BUSY stuck high)");
-        return ESP_ERR_NOT_FOUND;
-    }
-
-    set_standby();
-#if CONFIG_EDGE_LORA_TCXO_MV > 0
-    {
-        /* 1.8 V TCXO (code 0x02), 5 ms start-up = 320 * 15.625 us. */
-        uint8_t v = CONFIG_EDGE_LORA_TCXO_MV >= 3300 ? 0x07 : CONFIG_EDGE_LORA_TCXO_MV >= 3000 ? 0x06
-                  : CONFIG_EDGE_LORA_TCXO_MV >= 2700 ? 0x05 : CONFIG_EDGE_LORA_TCXO_MV >= 2400 ? 0x04
-                  : CONFIG_EDGE_LORA_TCXO_MV >= 2200 ? 0x03 : CONFIG_EDGE_LORA_TCXO_MV >= 1800 ? 0x02
-                  : CONFIG_EDGE_LORA_TCXO_MV >= 1700 ? 0x01 : 0x00;
-        uint8_t p[4] = {v, 0x00, 0x01, 0x40};
-        cmd(OP_DIO3_TCXO, p, 4);
-        uint8_t cal = 0x7f;
-        cmd(OP_CALIBRATE, &cal, 1);
-        vTaskDelay(pdMS_TO_TICKS(5));
-        wait_busy(50);
-        uint8_t clr[2] = {0, 0};
-        cmd(OP_CLEAR_ERRORS, clr, 2); /* XOSC start error is expected after switching to TCXO */
-    }
-#endif
-    uint8_t one = 0x01;
-    cmd(OP_DIO2_RF_SWITCH, &one, 1);
-    cmd(OP_SET_REGULATOR, &one, 1); /* DC-DC */
-    cmd(OP_SET_PACKET_TYPE, &one, 1); /* LoRa */
-
-    /* After reset the LoRa sync word register reads 0x14 (private network 0x1424). */
-    uint8_t sw = read_reg(REG_SYNC_WORD_MSB);
-    if (sw != 0x14) {
-        ESP_LOGE(TAG, "unexpected sync word register 0x%02x; radio missing?", sw);
-        return ESP_ERR_NOT_FOUND;
-    }
-    uint8_t base[2] = {0, 0};
-    cmd(OP_SET_BUF_BASE, base, 2);
-
-    uint8_t errs[2] = {0};
-    cmd_read(OP_GET_ERRORS, NULL, 0, errs, 2);
-    if (errs[0] || errs[1]) ESP_LOGW(TAG, "device errors 0x%02x%02x", errs[0], errs[1]);
+    err = chip_reset();
+    if (err != ESP_OK) return err;
 
     s_present = true;
     ESP_LOGI(TAG, "SX1262 ready");
@@ -288,9 +301,23 @@ static esp_err_t set_packet_params(uint8_t payload_len)
     return cmd(OP_SET_PKT_PARAMS, p, 6);
 }
 
-esp_err_t sx1262_configure(const sx1262_cfg_t *c)
+static int8_t tx_power(const sx1262_cfg_t *c)
 {
-    if (!s_present) return ESP_ERR_INVALID_STATE;
+    return c->power_dbm > 22 ? 22 : c->power_dbm < -9 ? -9 : c->power_dbm;
+}
+
+static uint8_t sync_msb(const sx1262_cfg_t *c)
+{
+    return (uint8_t)((c->sync_word & 0xf0) | 0x04);
+}
+
+static uint8_t sync_lsb(const sx1262_cfg_t *c)
+{
+    return (uint8_t)(((c->sync_word & 0x0f) << 4) | 0x04);
+}
+
+static void apply_config(const sx1262_cfg_t *c)
+{
     set_standby();
 
     uint32_t frf = (uint32_t)(((double)c->freq_mhz * 1e6 * (double)(1 << 25)) / 32e6);
@@ -300,10 +327,7 @@ esp_err_t sx1262_configure(const sx1262_cfg_t *c)
 
     uint8_t pa[4] = {0x04, 0x07, 0x00, 0x01}; /* SX1262, up to +22 dBm */
     cmd(OP_SET_PA_CONFIG, pa, 4);
-    int8_t pwr = c->power_dbm;
-    if (pwr > 22) pwr = 22;
-    if (pwr < -9) pwr = -9;
-    uint8_t tp[2] = {(uint8_t)pwr, 0x04 /* 200 us ramp */};
+    uint8_t tp[2] = {(uint8_t)tx_power(c), 0x04 /* 200 us ramp */};
     cmd(OP_SET_TX_PARAMS, tp, 2);
     write_reg(REG_OCP, 0x38); /* 140 mA */
 
@@ -324,8 +348,8 @@ esp_err_t sx1262_configure(const sx1262_cfg_t *c)
     /* Errata 15.2: better resistance to antenna mismatch. */
     write_reg(REG_TX_CLAMP, read_reg(REG_TX_CLAMP) | 0x1e);
 
-    write_reg(REG_SYNC_WORD_MSB, (uint8_t)((c->sync_word & 0xf0) | 0x04));
-    write_reg(REG_SYNC_WORD_LSB, (uint8_t)(((c->sync_word & 0x0f) << 4) | 0x04));
+    write_reg(REG_SYNC_WORD_MSB, sync_msb(c));
+    write_reg(REG_SYNC_WORD_LSB, sync_lsb(c));
     write_reg(REG_RX_GAIN, c->rx_boosted ? 0x96 : 0x94); /* boosted or power-saving RX gain */
 
     uint16_t mask = SX_IRQ_TX_DONE | SX_IRQ_RX_DONE | SX_IRQ_PREAMBLE | SX_IRQ_HEADER_VALID |
@@ -333,9 +357,16 @@ esp_err_t sx1262_configure(const sx1262_cfg_t *c)
     uint8_t ip[8] = {mask >> 8, mask & 0xff, mask >> 8, mask & 0xff, 0, 0, 0, 0};
     cmd(OP_SET_DIO_IRQ, ip, 8);
     sx1262_clear_irq(SX_IRQ_ALL);
+}
 
+esp_err_t sx1262_configure(const sx1262_cfg_t *c)
+{
+    if (!s_present) return ESP_ERR_INVALID_STATE;
+    s_cfg = *c;
+    s_configured = true;
+    apply_config(&s_cfg);
     ESP_LOGI(TAG, "configured %.3f MHz, SF%u, BW %.1f kHz, CR 4/%u, %d dBm", c->freq_mhz, c->sf,
-             c->bw_khz, c->cr, pwr);
+             c->bw_khz, c->cr, tx_power(c));
     return ESP_OK;
 }
 
@@ -377,6 +408,56 @@ esp_err_t sx1262_sleep(void)
     esp_err_t err = cmd(OP_SET_SLEEP, &p, 1);
     if (err == ESP_OK) s_asleep = true;
     return err;
+}
+
+static bool receiving(void)
+{
+    if (sx1262_chip_mode() == SX_MODE_RX) return true;
+    vTaskDelay(pdMS_TO_TICKS(2)); /* may just be switching over */
+    return sx1262_chip_mode() == SX_MODE_RX;
+}
+
+/* A chip that reset itself (a dip in its supply) is back on defaults: it would receive, but not on our channel. */
+static bool setup_kept(void)
+{
+    return read_reg(REG_SYNC_WORD_MSB) == sync_msb(&s_cfg) && read_reg(REG_SYNC_WORD_LSB) == sync_lsb(&s_cfg);
+}
+
+sx1262_rx_check_t sx1262_check_rx(void)
+{
+    if (!s_present || !s_configured) return SX_RX_FAILED;
+    bool kept = setup_kept();
+    if (kept && receiving()) return SX_RX_OK;
+    ESP_LOGW(TAG, "radio stopped receiving (chip mode %u, settings %s)", sx1262_chip_mode(), kept ? "kept" : "lost");
+    if (kept) {
+        set_standby();
+        apply_config(&s_cfg); /* the RX gain does not survive a sleep */
+        sx1262_start_rx();
+        if (receiving()) return SX_RX_RESTARTED;
+    }
+    if (chip_reset() == ESP_OK) {
+        apply_config(&s_cfg);
+        sx1262_start_rx();
+        if (receiving()) return SX_RX_RESET;
+    }
+    return SX_RX_FAILED;
+}
+
+esp_err_t sx1262_recalibrate(void)
+{
+    if (!s_present || !s_configured) return ESP_ERR_INVALID_STATE;
+    set_standby(); /* the chip only accepts SetSleep from standby */
+    esp_err_t err = sx1262_sleep();
+    if (err == ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(2)); /* 500 us at least before it can be woken */
+        err = set_standby();
+    }
+    if (err == ESP_OK) {
+        setup_base();
+        apply_config(&s_cfg); /* also calibrates the image for our band: full calibration assumes 902-928 MHz */
+    }
+    esp_err_t rx = sx1262_start_rx();
+    return err != ESP_OK ? err : rx;
 }
 
 uint16_t sx1262_get_irq(void)

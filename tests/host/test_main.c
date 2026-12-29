@@ -8,6 +8,7 @@
 #include "edge_dns.h"
 #include "mesh_crypto.h"
 #include "edge_util.h"
+#include "mesh_nodes.h"
 #include "mesh_pb.h"
 #include "mesh_radio.h"
 #include "mesh_admin.h"
@@ -708,8 +709,59 @@ static void test_tak(void)
     CHECK(mesh_admin_apply(req, w.len, &x, &cfg, &m, &res) && res.mod_changed && m.tak_team == 3 && m.tak_role == 2);
 }
 
+/* The index a full list gives up, chosen the way node_get does it. */
+static int evicted(const uint8_t *value, const int64_t *heard, int n)
+{
+    int v = -1;
+    for (int i = 0; i < n; i++) {
+        if (v < 0 || mesh_node_leaves_first(value[i], heard[i], value[v], heard[v])) v = i;
+    }
+    return v;
+}
+
+static void test_node_list(void)
+{
+    CHECK(mesh_node_value(false, false) == 0 && mesh_node_value(true, false) == 1);
+    CHECK(mesh_node_value(true, true) == 2 && mesh_node_value(false, true) == 2);
+
+    /* A stranger heard a moment ago leaves before a contact with a key, however long ago that was heard. */
+    uint8_t value[] = {2, 0, 1, 2};
+    int64_t heard[] = {1000, 9000, 5000, 2000};
+    CHECK(evicted(value, heard, 4) == 1);
+    value[1] = 1; /* no strangers left: the older of the two without a key */
+    CHECK(evicted(value, heard, 4) == 2);
+    value[1] = value[2] = 2; /* only contacts with keys: the longest unheard */
+    CHECK(evicted(value, heard, 4) == 0);
+
+    /* Restart without a clock: order kept, and everything older than a node heard in this boot. */
+    int64_t up[] = {700000, 5000, 90000};
+    uint32_t none[] = {0, 0, 0};
+    int64_t r1[3];
+    for (int i = 0; i < 3; i++) r1[i] = mesh_node_restored_rank(up, none, 3, i);
+    CHECK(r1[0] == -1 && r1[2] == -2 && r1[1] == -3);
+    uint8_t keyed[] = {2, 2, 2};
+    CHECK(evicted(keyed, r1, 3) == 1);
+
+    /* Second restart: node 1 was heard in between (at uptime 40 ms), so it is now the newest. */
+    r1[1] = 40;
+    int64_t r2[3];
+    for (int i = 0; i < 3; i++) r2[i] = mesh_node_restored_rank(r1, none, 3, i);
+    CHECK(r2[1] == -1 && r2[0] == -2 && r2[2] == -3);
+
+    /* A list saved by v0.3.1 holds 0 for nodes it had restored: their clock time decides. */
+    int64_t old[] = {0, 0, 0, 1200};
+    uint32_t at[] = {1790000000u, 1795000000u, 0, 0};
+    CHECK(mesh_node_restored_rank(old, at, 4, 3) == -1 && mesh_node_restored_rank(old, at, 4, 1) == -2);
+    CHECK(mesh_node_restored_rank(old, at, 4, 0) == -3 && mesh_node_restored_rank(old, at, 4, 2) == -4);
+
+    /* Full ties still get distinct ranks. */
+    int64_t same[] = {0, 0};
+    CHECK(mesh_node_restored_rank(same, none, 2, 0) == -1 && mesh_node_restored_rank(same, none, 2, 1) == -2);
+}
+
 int main(void)
 {
+    test_node_list();
     test_frequency();
     test_channel_hash();
     test_airtime();
