@@ -1102,6 +1102,7 @@ function renderMeshSelf(m) {
   if (m.polite_hold) rows.push(["Sending", "holding back while the channel is busy"]);
   rows.push(["Received / private / not decoded", (c.rx || 0) + " / " + (c.rx_pki || 0) + " / " + (c.rx_bad || 0)]);
   rows.push(["Sent / relayed / dropped", (c.tx || 0) + " / " + (c.relayed || 0) + " / " + (c.tx_dropped || 0)]);
+  if (c.radio_restarts || c.radio_resets) rows.push(["Radio stopped receiving, recovered", (c.radio_restarts || 0) + " by restart / " + (c.radio_resets || 0) + " by reset"]);
   if (m.paxcounter) rows.push(["Paxcounter (sent as counts only)", m.paxcounter.ble + " Bluetooth · " + m.paxcounter.wifi + " Wi-Fi"]);
   if (m.admin) rows.push(["Remote admin", !m.admin.enabled ? "off" : (m.admin.mode === "keys" ? m.admin.keys + " admin key(s) only" : "open to any node") + " · " + m.admin.requests + " requests, " + m.admin.refused + " refused"]);
   const sv = m.store_forward_server;
